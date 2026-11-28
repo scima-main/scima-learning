@@ -212,6 +212,22 @@ copy-its-link button; and bootstrap's init() resolves the hash's FIRST path
 - **Library parsing**: EPUB/MOBI bundles + lazily fetched pdf.js produce
   chapters/bookmarks/citations; citations (`{sourceId, chapterId, charStart,
   charEnd}`) travel on cards and render as "📖 Source" badges in study.
+- **PDF internal links** (`dashboard-library.js`, reader): a PDF's own
+  cross-references (equation/figure/citation/TOC links — `Link` annotations
+  with a `/Dest` or `/GoTo` action) are live. `addPdfLinkLayer()` overlays one
+  transparent hotspot per link on each page wrapper, positioned in **percent**
+  of the page box so zoom needs no rebuild. `resolvePdfDest()` turns a named or
+  explicit destination into `{page, yFrac}` (XYZ/FitH/FitBH/FitR carry a y
+  anchor, other views land at the page top; results cached per destination).
+  `goToPdfDest()` renders forward on demand when the target page isn't in the
+  DOM yet (page batches are chained through `pdfRenderChain`, so a jump and a
+  "Load more" click can't double-render, and the cumulative char-offset map
+  stays sequential), jumps *instantly* (the canvas↔sidebar scroll sync would
+  cancel a smooth scroll), and flashes the target (`.pdf-link-flash`). Before
+  every jump the position is pushed on `pdfLinkBackStack` (`{page, frac}` —
+  zoom-independent, capped at 50); the floating `#pdf-link-back` pill and
+  **Alt+←** pop it, like following an equation reference in a math paper and
+  returning to the sentence. External-URL links are deliberately not wired.
 - **AI Capture** (Create Deck modal): talks to a *user-local*
   OpenAI-compatible server (`settings.aiEndpoint`, e.g. LM Studio) or
   builds a copy/paste prompt — never to the SCIMA backend.

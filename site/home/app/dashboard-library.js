@@ -1041,6 +1041,22 @@ function openLibraryReader(sourceId) {
   let pdfLoadingEl = null;
   let zoomLabel = null;
 
+  // ── PDF internal links ───────────────────────────────────────────────────
+  // PDFs carry their own cross-references (equation / figure / citation / TOC
+  // links) as Link annotations. We overlay a transparent hotspot per link on
+  // each rendered page (see addPdfLinkLayer) and resolve it to a page + y
+  // position on click. Before jumping, the reader's position is pushed on
+  // pdfLinkBackStack so "← Back" / Alt+← returns to the sentence you were
+  // reading, the way math-paper readers behave after following an (eq. 3).
+  const PDF_LINK_STACK_MAX = 50;
+  let pdfLinkBackStack = [];      // [{page, frac}] — page + fractional offset, zoom-independent
+  let pdfRenderChain = Promise.resolve();   // serialises page-render batches (Load more vs link jumps)
+  const pdfDestCache = new Map(); // String(dest) -> Promise<{page, yFrac}|null>
+  const pdfBackBtn = IS_PDF ? el('button', {
+    id:'pdf-link-back', hidden:'', title:'Back to where you were (Alt+←)', 'aria-label':'Back to previous reading position'
+  }, [scIcon('undo'), el('span', { class:'pdf-link-back-label' }, 'Back')]) : null;
+  if (pdfBackBtn) pdfBackBtn.addEventListener('click', () => pdfLinkGoBack());
+
   // cssScale() is what the page *looks* like on screen (CSS px); effectiveRenderScale()
   // is what it's actually rasterised at — bumped by devicePixelRatio so default zoom is
   // crisp on hi-DPI screens, and re-derived on every zoom change so the canvas is always
@@ -1083,6 +1099,7 @@ function openLibraryReader(sourceId) {
       wrap.appendChild(canvas);
       textBody.appendChild(wrap);
       await renderPdfPageCanvas(pageNum, wrap, canvas);
+      await addPdfLinkLayer(pageNum, page, wrap);
 
       // Extract this page's text once and reuse it both for the sidebar and for the
       // char-offset map — built with the exact same join logic as extractPDFText()
@@ -1105,10 +1122,22 @@ function openLibraryReader(sourceId) {
     pdfRenderedPages = toPage;
   }
 
-  async function loadMorePdfPages() {
+  // Renders the next batch of pages — or, when `upTo` is given (link jumps), as
+  // many batches' worth as needed to include that page in ONE pass, so the
+  // sidebar offset map (which is cumulative) stays sequential. Calls are chained
+  // so a link jump and a "Load more" click can never render the same page twice.
+  function loadMorePdfPages(upTo) {
+    const target = typeof upTo === 'number' ? upTo : 0;   // onclick passes an Event — ignore it
+    pdfRenderChain = pdfRenderChain
+      .then(() => _loadMorePdfPages(target))
+      .catch(err => console.warn('[SCIMA] PDF page render failed:', err));
+    return pdfRenderChain;
+  }
+  async function _loadMorePdfPages(upTo) {
+    if (!pdfDoc || pdfRenderedPages >= pdfDoc.numPages) return;
     const prevBtn = textBody.querySelector('.pdf-load-more');
     if (prevBtn) prevBtn.remove();
-    const next = Math.min(pdfDoc.numPages, pdfRenderedPages + PDF_PAGE_BATCH);
+    const next = Math.min(pdfDoc.numPages, Math.max(pdfRenderedPages + PDF_PAGE_BATCH, upTo));
     await renderPdfPages(pdfRenderedPages + 1, next);
     if (pdfLoadingEl) { pdfLoadingEl.remove(); pdfLoadingEl = null; }
     if (next < pdfDoc.numPages) {
@@ -1211,6 +1240,142 @@ function openLibraryReader(sourceId) {
     textBody.addEventListener('scroll', () => sync(textBody, pdfTextSidebar, '.pdf-page-wrap', '.pdf-text-page'));
     pdfTextSidebar.addEventListener('scroll', () => sync(pdfTextSidebar, textBody, '.pdf-text-page', '.pdf-page-wrap'));
   }
+
+  // ── PDF internal links: hotspots, destination resolution, jump + back ─────
+  // Hotspots are positioned in PERCENT of the page box, so they follow every
+  // zoom level for free (setPdfZoom only resizes the page wrapper) and never
+  // need rebuilding when pages are re-rasterised.
+  async function addPdfLinkLayer(pageNum, page, wrap) {
+    let annots;
+    try { annots = await page.getAnnotations({ intent: 'display' }); }
+    catch (e) { return; }   // no links is the same as a page without annotations
+    const links = (annots || []).filter(a =>
+      a && a.subtype === 'Link' && a.dest && Array.isArray(a.rect) && a.rect.length === 4);
+    if (!links.length) return;
+    const vp = page.getViewport({ scale: 1 });
+    const pct = v => (Math.round(v * 10000) / 100).toFixed(2);
+    const layer = el('div', { class: 'pdf-link-layer' });
+    for (const a of links) {
+      const [x1, y1, x2, y2] = vp.convertToViewportRectangle(a.rect);
+      const w = Math.abs(x2 - x1), h = Math.abs(y2 - y1);
+      if (w < 1 || h < 1) continue;
+      const link = el('a', {
+        class: 'pdf-link', role: 'link', tabindex: '0',
+        'aria-label': 'Jump to linked location in this document',
+        title: 'Jump to linked location (Alt+← to come back)',
+        style: `left:${pct(Math.min(x1, x2) / vp.width)}%;top:${pct(Math.min(y1, y2) / vp.height)}%;` +
+               `width:${pct(w / vp.width)}%;height:${pct(h / vp.height)}%`
+      });
+      // Name the destination page in the tooltip the first time the link is
+      // approached (resolving needs async pdf.js calls — not worth doing for
+      // every link up front).
+      const labelOnce = () => resolvePdfDest(a.dest).then(t => {
+        if (t) {
+          link.title = `Go to page ${t.page} (Alt+← to come back)`;
+          link.setAttribute('aria-label', `Jump to page ${t.page}`);
+        }
+      });
+      link.addEventListener('mouseenter', labelOnce, { once: true });
+      link.addEventListener('focus', labelOnce, { once: true });
+      link.addEventListener('click', e => { e.preventDefault(); goToPdfDest(a.dest); });
+      link.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); goToPdfDest(a.dest); }
+      });
+      layer.appendChild(link);
+    }
+    if (layer.childNodes.length) wrap.appendChild(layer);
+  }
+
+  // dest → { page (1-based), yFrac (0 = top of page … 1 = bottom) } | null.
+  // Handles named destinations (string) and explicit arrays, with the view
+  // types that carry a vertical anchor: XYZ, FitH/FitBH (top), FitR (top edge).
+  // Everything else (Fit, FitV…) lands at the top of the page.
+  function resolvePdfDest(dest) {
+    const key = typeof dest === 'string' ? 's:' + dest : 'a:' + JSON.stringify(dest);
+    if (!pdfDestCache.has(key)) pdfDestCache.set(key, _resolvePdfDest(dest).catch(() => null));
+    return pdfDestCache.get(key);
+  }
+  async function _resolvePdfDest(dest) {
+    if (!pdfDoc) return null;
+    let explicit = dest;
+    if (typeof dest === 'string') explicit = await pdfDoc.getDestination(dest);
+    if (!Array.isArray(explicit) || !explicit.length) return null;
+    const ref = explicit[0];
+    let pageIdx;
+    if (ref && typeof ref === 'object') pageIdx = await pdfDoc.getPageIndex(ref);
+    else if (Number.isInteger(ref)) pageIdx = ref;       // some producers use a 0-based page number
+    else return null;
+    if (!(pageIdx >= 0 && pageIdx < pdfDoc.numPages)) return null;
+    const view = explicit[1] && explicit[1].name;
+    let x = null, y = null;
+    if (view === 'XYZ') { x = explicit[2]; y = explicit[3]; }
+    else if (view === 'FitH' || view === 'FitBH') { y = explicit[2]; }
+    else if (view === 'FitR') { x = explicit[2]; y = explicit[5]; }
+    let yFrac = 0;
+    if (typeof y === 'number' && isFinite(y)) {
+      const pg = await pdfDoc.getPage(pageIdx + 1);
+      const vp = pg.getViewport({ scale: 1 });
+      const pt = vp.convertToViewportPoint(typeof x === 'number' ? x : 0, y);
+      yFrac = Math.min(1, Math.max(0, pt[1] / vp.height));
+    }
+    return { page: pageIdx + 1, yFrac };
+  }
+
+  function updatePdfBackBtn() {
+    if (!pdfBackBtn) return;
+    const n = pdfLinkBackStack.length;
+    pdfBackBtn.hidden = n === 0;
+    const label = pdfBackBtn.querySelector('.pdf-link-back-label');
+    if (label) label.textContent = n > 1 ? `Back (${n})` : 'Back';
+  }
+
+  function flashPdfTarget(page, yFrac) {
+    const wrap = textBody.querySelector(`.pdf-page-wrap[data-page="${page}"]`);
+    if (!wrap) return;
+    wrap.querySelectorAll('.pdf-link-flash').forEach(n => n.remove());
+    const f = el('div', { class: 'pdf-link-flash', style: `top:${(yFrac * 100).toFixed(2)}%` });
+    wrap.appendChild(f);
+    setTimeout(() => f.remove(), 1700);
+  }
+
+  async function goToPdfDest(dest) {
+    if (!pdfDoc) return;
+    const t = await resolvePdfDest(dest);
+    if (!t) { showToast('Link target not found in this PDF'); return; }
+    // Remember where the reader was before moving away.
+    const here = pdfPageInfoAt(textBody, '.pdf-page-wrap');
+    // The target may be beyond the pages rendered so far — render forward to it.
+    if (t.page > pdfRenderedPages) {
+      if (t.page - pdfRenderedPages > PDF_PAGE_BATCH) showToast(`Loading pages up to ${t.page}…`);
+      await loadMorePdfPages(t.page);
+    }
+    if (!textBody.querySelector(`.pdf-page-wrap[data-page="${t.page}"]`)) return;
+    if (here) {
+      pdfLinkBackStack.push(here);
+      if (pdfLinkBackStack.length > PDF_LINK_STACK_MAX) pdfLinkBackStack.shift();
+      updatePdfBackBtn();
+    }
+    // Instant jump, not smooth: the canvas↔sidebar scroll sync writes scrollTop
+    // on every scroll event, which would cancel an in-flight smooth scroll.
+    scrollContainerToPageFrac(textBody, '.pdf-page-wrap', t.page, t.yFrac);
+    flashPdfTarget(t.page, t.yFrac);
+  }
+
+  function pdfLinkGoBack() {
+    const prev = pdfLinkBackStack.pop();
+    updatePdfBackBtn();
+    if (!prev) return;
+    scrollContainerToPageFrac(textBody, '.pdf-page-wrap', prev.page, prev.frac);
+  }
+  // Alt+← = Back (browsers' own shortcut for history-back, so claim it while the
+  // reader has somewhere to go back to).
+  const onPdfLinkKey = (e) => {
+    if (!IS_PDF || !e.altKey || e.ctrlKey || e.metaKey || e.key !== 'ArrowLeft') return;
+    if (!pdfLinkBackStack.length) return;
+    e.preventDefault();
+    pdfLinkGoBack();
+  };
+  if (IS_PDF) document.addEventListener('keydown', onPdfLinkKey);
 
   // Selection toolbar — sits above reader (z:950) but below modal (z:1000)
   const selectionToolbar=el('div',{id:'reader-sel-toolbar',style:`
@@ -1712,6 +1877,7 @@ function openLibraryReader(sourceId) {
     scheduleSave(); // persist timeSpentSec
     window.removeEventListener('blur',  _onReaderBlur);
     window.removeEventListener('focus', _onReaderFocus);
+    document.removeEventListener('keydown', onPdfLinkKey);
     saveAutoBookmark();
     closeAnnotPopover();
     clearTimeout(annotPopoverTimer);
@@ -1879,6 +2045,15 @@ function openLibraryReader(sourceId) {
     style.textContent = `
       .pdf-page-wrap { position:relative; margin:0 auto 16px; box-shadow:0 2px 16px rgba(0,0,0,0.5); }
       .pdf-page-badge { position:absolute; top:6px; right:8px; font-size:10px; background:rgba(0,0,0,0.5); color:#fff; padding:2px 6px; border-radius:4px; z-index:2; pointer-events:none; }
+      .pdf-link-layer { position:absolute; inset:0; z-index:1; pointer-events:none; }
+      .pdf-link { position:absolute; display:block; pointer-events:auto; cursor:pointer; border-radius:2px; outline:none; transition:background .12s, box-shadow .12s; }
+      .pdf-link:hover, .pdf-link:focus-visible { background:rgba(91,206,250,0.22); box-shadow:0 0 0 1px rgba(91,206,250,0.8); }
+      .pdf-link-flash { position:absolute; left:4%; right:4%; height:26px; margin-top:-13px; border-radius:6px; background:rgba(91,206,250,0.28); box-shadow:0 0 0 2px rgba(91,206,250,0.85); pointer-events:none; z-index:1; animation:pdf-link-flash 1.6s ease-out forwards; }
+      @keyframes pdf-link-flash { 0% { opacity:0; } 12% { opacity:1; } 100% { opacity:0; } }
+      @media (prefers-reduced-motion: reduce) { .pdf-link-flash { animation:none; opacity:1; } }
+      #pdf-link-back { position:absolute; left:16px; bottom:16px; z-index:6; display:flex; align-items:center; gap:6px; padding:8px 14px; border-radius:999px; background:var(--surface2); color:var(--text); border:1px solid var(--border); box-shadow:0 4px 18px rgba(0,0,0,0.45); font-family:inherit; font-size:12px; font-weight:700; cursor:pointer; }
+      #pdf-link-back[hidden] { display:none; }
+      #pdf-link-back:hover { border-color:rgba(91,206,250,0.6); }
       .pdf-load-more { text-align:center; padding:16px 0; }
       .pdf-load-more-btn { padding:8px 24px; border-radius:8px; background:rgba(255,255,255,0.12); border:1px solid rgba(255,255,255,0.2); color:#fff; cursor:pointer; font-size:12px; font-weight:700; font-family:inherit; }
       #pdf-text-sidebar { flex-shrink:0; overflow-y:auto; overflow-x:hidden; border-left:1px solid var(--border); background:var(--surface2); padding:0 20px 24px; font-size:13.5px; line-height:1.7; color:var(--text); user-select:text; caret-color:transparent; }
@@ -2143,6 +2318,7 @@ function openLibraryReader(sourceId) {
   bodyRow.appendChild(textBody);
   if(pdfSidebarResizeHandle) bodyRow.appendChild(pdfSidebarResizeHandle);
   if(pdfTextSidebar) bodyRow.appendChild(pdfTextSidebar);
+  if(pdfBackBtn) bodyRow.appendChild(pdfBackBtn);
   bodyRow.appendChild(bmPanel);
 
   overlay.append(header, bodyRow);

@@ -1,8 +1,13 @@
-# CHANGELOG (last updated 24th October 2026, UTC)
+# CHANGELOG (last updated 28th November 2026, UTC)
+
+#### VERSION 2026.11.01-ALPHA	
+
+- library reader: internal PDF links now work 
+- a Back button (or Alt + ←) returns you to back to the original link to allow quick reference glances
 
 #### VERSION 2026.10.29-ALPHA	
 
-- Fixed: ordinary reloads (Ctrl+R) could lose the icon sprites, the changelog and the page declaration while a hard reload (Ctrl+Shift+R) worked.
+- fixed: ordinary reloads (Ctrl+R) could lose the icon sprites, the changelog and the page declaration while a hard reload (Ctrl+Shift+R) worked.
 
 #### VERSION 2026.10.28-ALPHA	
 
