@@ -450,6 +450,10 @@ function renderSettings(c) {
       defineLangSel
     ),
     makeToggle(scLbl('translate','Show Pinyin'),'Display Mandarin pinyin when selecting Chinese characters while reading','showPinyin'),
+    makeToggle(scLbl('refresh','Auto-load PDF Pages'),'While reading a PDF, load the next pages automatically when you get within a page of the end, instead of pressing Load more','pdfAutoLoad'),
+    makeToggle(scLbl('book-open','Two-Page Spread'),'Show PDFs as facing pages (also switchable from the reader header). Desktop only','pdfSpread'),
+    makeToggle('Cover Page Alone','In a spread, show page 1 on its own so even pages sit on the left, like a printed book','pdfSpreadCover'),
+    makeToggle(scLbl('sparkles','Recover Math from PDFs'),'When importing a PDF, rebuild equations in the extracted text as LaTeX where the file allows it. Applies to newly imported PDFs; existing sources keep their text','pdfRecoverMath'),
     makeToggle(scLbl('type','Single-Word Definitions'),'For a single word in a spaced script (Latin, Cyrillic, Arabic, etc.), show a definition in its own language instead of translating it','singleWordDefinition'),
     (()=>{
       const wrap=el('div',{style:'display:flex;align-items:center;justify-content:space-between;padding:14px 0;border-top:1px solid rgba(255,255,255,0.05);margin-top:4px;gap:10px;flex-wrap:wrap'});

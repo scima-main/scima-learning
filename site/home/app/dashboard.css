@@ -1681,6 +1681,7 @@ body.legal-page { overflow: auto; height: auto; min-height: 100%; }
    resize handle is pointer-only and hides here. */
 @media (max-width: 820px) {
   .reader-mobile-only { display: flex !important; }
+  .reader-desktop-only { display: none !important; }   /* two-page spread controls: no room on a phone */
   .reader-header { padding: 10px 12px !important; flex-wrap: wrap; row-gap: 8px; }
   #library-reader-overlay .reader-chapter-sidebar {
     position: absolute; top: 0; bottom: 0; left: 0; z-index: 12;

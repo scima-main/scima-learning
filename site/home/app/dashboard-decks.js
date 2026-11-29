@@ -1335,6 +1335,7 @@ async function exportSourceWithBookmarks(sourceId) {
     sourceName: source.name,
     sourceType: source.type || 'text',
     hasPdf: !!isPdf,
+    pdfTextVer: isPdf ? (source.pdfTextVer || 1) : undefined,   // zip re-import rebuilds the text with this algorithm
     hasHtml: !!(source.hasHtml),
     contentHash: source.contentHash || null,
     bookmarks: source.bookmarks || [],

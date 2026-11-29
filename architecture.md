@@ -65,7 +65,7 @@ makes a network call.
 |---|---|
 | `site/home/` | Static multi-page frontend (unminified source of truth). Route dirs contain only an `index.html`; all shared assets live at the landing root so every reference can be relative (§3.1). |
 | `minified/` | Deploy bundle: `minified/home/` (transfer-size-minified frontend) + `minified/backend/` (a byte-identical GENERATED COPY of `site/backend/`, re-synced by `minify.sh` — never hand-edited; the canonical backend lives in `site/`, §4). `main.py` serves `minified/home` when run from there (§4.2). |
-| `home/shared/` | Cross-context libraries: `shared.js` (sanitizers, rich text), `srs-core.js` + `srs.js` (schedulers), `theme.js` (presets/schedule), `scima-schema.js` (interchange schemas), `translate-shared.js` (define/translate/pinyin). |
+| `home/shared/` | Cross-context libraries: `shared.js` (sanitizers, rich text), `srs-core.js` + `srs.js` (schedulers), `theme.js` (presets/schedule), `scima-schema.js` (interchange schemas), `translate-shared.js` (define/translate/pinyin), `pdf-text.js` (PDF page-text reconstruction + best-effort LaTeX recovery; pure logic, Node-exportable, lazy-loaded on PDF import). |
 | `home/assets/svg/` | The one icon system: `<name>.svg` standalone files + the generated `icons.svg` sprite (both emitted by `build.py` — never hand-edited). `shared/icons.js` inlines the sprite once per document; every glyph in the UI is then a `<use>` reference (`scIcon/scLbl/scAuto`), so icons share one 24×24 stroke grid, size with font-size and colour with `currentColor`. Icon fields in catalogs (nav, modes, achievements, quests, source types) hold icon NAMES; user-chosen deck/folder emoji flow through the same renderers and are detected by `scIsIconName()`. |
 | `home/app/` | The dashboard split: `dashboard-core.js` (must load first) … `dashboard-bootstrap.js` (must load last), plus per-view modules. |
 | `home/lib/` | Vendored bundles: KaTeX (+mhchem), fflate (zip), EPUB/MOBI parsers, process-shim, lazily-loaded pdf.js. |
@@ -228,6 +228,50 @@ copy-its-link button; and bootstrap's init() resolves the hash's FIRST path
   zoom-independent, capped at 50); the floating `#pdf-link-back` pill and
   **Alt+←** pop it, like following an equation reference in a math paper and
   returning to the sentence. External-URL links are deliberately not wired.
+  Hotspots glow faintly at rest (`mix-blend-mode:multiply` keeps the text
+  crisp) and intensify on hover.
+- **PDF reader layout** (`dashboard-library.js`): *Spread* (`settings.pdfSpread`,
+  header toggle, ignored below the 820px reader breakpoint) lays pages out as
+  `.pdf-spread` rows `[left][right]`; `settings.pdfSpreadCover` shifts the
+  pairing so page 1 sits alone on the right and even pages are on the left.
+  `placePdfPageWrap()` puts each rendered page in its slot (a short row gets an
+  invisible `.pdf-spread-blank`, kept the size of its page by a
+  ResizeObserver); `relayoutPdf()` re-flows already-rendered pages when the
+  mode/pairing changes, keeping the reading position. In a spread `100%` zoom
+  means "two pages fit the pane" (`pdfBaseScale()`), so it re-fits on window or
+  panel resize. The **extracted-text panel** is collapsible: drag its edge
+  past `COLLAPSE_BELOW` (150px) and it snaps shut leaving a pull tab on the
+  right edge (`#pdf-text-sidebar-resize.collapsed`); click or drag the tab to
+  restore the last width. State lives in `localStorage`
+  (`scima_pdf_text_sidebar_collapsed` / `_width`). **Auto-load**
+  (`settings.pdfAutoLoad`) calls `loadMorePdfPages()` when the reader is within
+  one page-height of the end of the loaded pages instead of showing the
+  Load-more button (`maybeAutoLoadPdfPages()`, guarded by `pdfAutoBusy`).
+- **PDF text extraction & LaTeX recovery** (`shared/pdf-text.js`,
+  `extractPDFTextEx()` in `dashboard-library.js`): pdf.js yields one item per
+  positioned glyph run, so typeset maths joins into word salad. `scPdfPageText()`
+  rebuilds it from geometry: lines are grouped in stream order (columns never
+  interleave), fraction bars and radical overbars come from the operator list
+  (`scPdfExtractRules()` tracks the CTM through save/restore/transform/forms),
+  super/subscripts from size + baseline offset, display-style limits and TeX's
+  CMEX big operators/delimiters/radicals from the real font name
+  (`page.commonObjs`), Unicode math alphanumerics (XeTeX/Word/STIX) and the
+  Greek/operator table map to LaTeX, and the result is wrapped as `$…$` inline
+  or `$$…$$ (n)` for numbered/indented display lines. Output is validated
+  against the vendored KaTeX in the tests. Guards against false positives:
+  fractions need a tight, centred, non-prose numerator and denominator (table
+  rules and heading underlines are rejected), and pure prose round-trips
+  character-for-character. Limits: it recovers only what the PDF encodes as
+  Unicode text + vector rules — fonts with no ToUnicode map, glyphs drawn as
+  paths, matrices/arrays and multi-line constructs stay plain reflowed text.
+  **Versioning**: sources carry `pdfTextVer` (absent/1 = legacy
+  `items.join(' ')`, 2 = reconstructed) plus `pdfPageOffsets` (start of each
+  page in `source.content`). The reader slices page text out of
+  `source.content` with those offsets rather than re-running the
+  reconstruction, so the sidebar can never drift from the text bookmarks and
+  citations index into; legacy sources keep recomputing the old join. Zip
+  exports record `pdfTextVer` and re-imports rebuild with the same algorithm.
+  `settings.pdfRecoverMath` (default on) governs new imports only.
 - **AI Capture** (Create Deck modal): talks to a *user-local*
   OpenAI-compatible server (`settings.aiEndpoint`, e.g. LM Studio) or
   builds a copy/paste prompt — never to the SCIMA backend.

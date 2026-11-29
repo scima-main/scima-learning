@@ -66,7 +66,28 @@ function scSanitizeBookDom(parsed) {
   return parsed;
 }
 
-async function extractPDFText(file) {
+// Lazily loads shared/pdf-text.js (page-text reconstruction + best-effort LaTeX recovery) the same way
+// pdf.js itself is loaded. Resolves false when it can't be had (offline extension build, blocked script) —
+// the caller then falls back to the legacy plain join and records pdfTextVer 1.
+async function ensurePdfTextLib() {
+  if (typeof scPdfPageText === 'function') return true;
+  try {
+    await new Promise((res, rej) => { const s = document.createElement('script'); s.src = assetUrl('shared/pdf-text.js'); s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  } catch (e) { return false; }
+  return typeof scPdfPageText === 'function';
+}
+
+// Returns { content, pdfTextVer, pdfPageOffsets }.
+//   pdfTextVer 1 = legacy: every text run joined with ' ', one page per line (what sources imported before the
+//                  math recovery hold; the reader recomputes those pages the same way).
+//   pdfTextVer 2 = reconstructed text (reflowed lines, $…$ LaTeX where recoverable). pdfPageOffsets[i] is where
+//                  page i+1 starts in `content` (length numPages+1): the reader slices pages back out of
+//                  source.content with these instead of re-running the reconstruction, so the sidebar can
+//                  never drift from the stored text that bookmarks/citations index into.
+// opts.pdfTextVer forces a version (zip re-imports must reproduce the exporting source's version so restored
+// bookmark offsets line up); otherwise Settings → pdfRecoverMath decides.
+async function extractPDFTextEx(file, opts) {
+  opts = opts || {};
   if(!window.pdfjsLib){
     await new Promise((res,rej)=>{ const s=document.createElement('script'); s.src=assetUrl('lib/pdf.min.js'); s.onload=res; s.onerror=rej; document.head.appendChild(s); });
     window.pdfjsLib.GlobalWorkerOptions.workerSrc=assetUrl('lib/pdf.worker.min.js');
@@ -86,11 +107,31 @@ async function extractPDFText(file) {
   // vendored bundle is upgraded to pdf.js 4.x.
   try { pdf=await window.pdfjsLib.getDocument({data:buf, isEvalSupported:false}).promise; }
   catch(e){ throw new Error('PDF could not be parsed: '+(e?.message||String(e)||'unknown error')); }
+  const wantMath = opts.pdfTextVer ? opts.pdfTextVer >= 2
+                                   : (typeof state === 'undefined' || state.settings.pdfRecoverMath !== false);
+  const mathOk = wantMath && await ensurePdfTextLib();
   let text='';
-  for(let i=1;i<=pdf.numPages;i++){ const page=await pdf.getPage(i); const content=await page.getTextContent(); text+=content.items.map(x=>x.str).join(' ')+'\n'; }
+  const offs=[];
+  for(let i=1;i<=pdf.numPages;i++){
+    offs.push(text.length);
+    const page=await pdf.getPage(i);
+    let ps;
+    if(mathOk){
+      try { ps = scPdfPageText(await scPdfCollectPage(page, window.pdfjsLib.OPS)); }
+      catch(e){ const content=await page.getTextContent(); ps=content.items.map(x=>x.str).join(' ')+'\n'; }
+    } else {
+      const content=await page.getTextContent(); ps=content.items.map(x=>x.str).join(' ')+'\n';
+    }
+    text+=ps;
+  }
+  offs.push(text.length);
   if(!text.trim()) throw new Error('No text could be extracted — this PDF may be scanned/image-only');
-  return text.trim();
+  const lead = text.length - text.trimStart().length;      // trim() must not shift the page offsets
+  const content = text.trim();
+  if(!mathOk) return { content, pdfTextVer: 1, pdfPageOffsets: undefined };
+  return { content, pdfTextVer: 2, pdfPageOffsets: offs.map(o => Math.min(content.length, Math.max(0, o - lead))) };
 }
+async function extractPDFText(file) { return (await extractPDFTextEx(file, { pdfTextVer: 1 })).content; }
 
 // Strip HTML tags and collapse whitespace for plain text extraction.
 // NOTE: deliberately does NOT use .innerText. innerText is layout-derived (it only inserts
@@ -261,9 +302,9 @@ async function extractMOBIText(file) {
   return { content: text.trim(), chapters, htmlChapters };
 }
 
-async function extractFileText(file) {
+async function extractFileText(file, opts) {
   const name = file.name.toLowerCase();
-  if(name.endsWith('.pdf'))               return { content: await extractPDFText(file), chapters: [] };
+  if(name.endsWith('.pdf')) { const r = await extractPDFTextEx(file, opts); return { content: r.content, chapters: [], pdfTextVer: r.pdfTextVer, pdfPageOffsets: r.pdfPageOffsets }; }
   if(name.endsWith('.epub'))              return await extractEPUBText(file);
   if(name.endsWith('.mobi')||name.endsWith('.azw3')) return await extractMOBIText(file);
   return { content: await file.text(), chapters: [] }; // .txt and others
@@ -809,7 +850,10 @@ function openImportSourceModal(defaultFolderId) {
       setStatus('⏳ Extracting…', false);
       importBtn.disabled = true;
       try {
-        const {content, chapters: extractedChapters, htmlChapters} = await extractFileText(_sourceFile);
+        // A zip re-import must rebuild the text with the SAME algorithm that produced the exported bookmark
+        // offsets (exports predating pdfTextVer used the legacy join).
+        const {content, chapters: extractedChapters, htmlChapters, pdfTextVer, pdfPageOffsets} =
+          await extractFileText(_sourceFile, _modsData ? { pdfTextVer: _modsData.pdfTextVer || 1 } : undefined);
         if(!content) { setErr('No text content could be extracted'); importBtn.disabled=false; return; }
 
         // Chapters: prefer the ones from the mods file (they carry IDs cited cards reference),
@@ -838,6 +882,7 @@ function openImportSourceModal(defaultFolderId) {
           content,
           chapters,
           hasPdf: !!pdfDataUrl,
+          ...(pdfDataUrl && pdfPageOffsets ? { pdfTextVer, pdfPageOffsets } : {}),
           hasHtml: !!(finalHtmlChapters?.length),
           libraryFolderId: defaultFolderId||null,
           bookmarks: [],
@@ -920,7 +965,8 @@ function openAddSourceModal(defaultFolderId) {
             statusEl.style.display='none'; errEl.style.display='none';
             statusEl.textContent='⏳ Extracting…'; statusEl.className=''; statusEl.style.display='';
             try{
-              const {content, chapters, htmlChapters}=await extractFileText(file);
+              const {content, chapters, htmlChapters, pdfTextVer, pdfPageOffsets}=await extractFileText(file);
+              zone._extractedPdfMeta=pdfPageOffsets?{pdfTextVer,pdfPageOffsets}:null;
               zone._extractedText=content;
               zone._extractedChapters=chapters;
               zone._extractedHtmlChapters=htmlChapters||null;
@@ -959,7 +1005,7 @@ function openAddSourceModal(defaultFolderId) {
       // extension, a single localStorage entry on the site — see dashboard-blobstore.js).
       if(pdfDataUrl) blobStore.setChunks('pdf', newSrcId, pdfDataUrl);
       if(htmlChapters) saveHtmlChapters(newSrcId, htmlChapters);
-      const newSrc={id:newSrcId,name,type:typeSel.value,content,chapters,hasPdf:!!pdfDataUrl,hasHtml:!!(htmlChapters?.length),libraryFolderId:defaultFolderId||null,subjectKey:null,timeSpentSec:0,charsRead:0};
+      const newSrc={id:newSrcId,name,type:typeSel.value,content,chapters,hasPdf:!!pdfDataUrl,...(pdfDataUrl&&zoneLabel2?._extractedPdfMeta?zoneLabel2._extractedPdfMeta:{}),hasHtml:!!(htmlChapters?.length),libraryFolderId:defaultFolderId||null,subjectKey:null,timeSpentSec:0,charsRead:0};
       state.sources.push(newSrc);
       hashContent(content).then(h=>{ if(h){ newSrc.contentHash=h; scheduleSave(); } });
       scheduleSave(); closeModal(); renderView('library'); showToast(`Source added: ${name} 📖`);
@@ -1040,6 +1086,7 @@ function openLibraryReader(sourceId) {
   let pdfRunningOffset = 0;
   let pdfLoadingEl = null;
   let zoomLabel = null;
+  let pdfStoredOffsets = (IS_PDF && source.pdfTextVer >= 2 && Array.isArray(source.pdfPageOffsets)) ? source.pdfPageOffsets : null;
 
   // ── PDF internal links ───────────────────────────────────────────────────
   // PDFs carry their own cross-references (equation / figure / citation / TOC
@@ -1061,7 +1108,90 @@ function openLibraryReader(sourceId) {
   // is what it's actually rasterised at — bumped by devicePixelRatio so default zoom is
   // crisp on hi-DPI screens, and re-derived on every zoom change so the canvas is always
   // re-rendered at real (vector-sourced) resolution instead of being CSS-stretched & blurry.
-  function cssScale(){ return PDF_BASE_SCALE * pdfZoom; }
+  // ── Two-page spread ────────────────────────────────────────────────────────
+  // Spread mode lays pages out as facing pairs (.pdf-spread rows: [left][right]). "Cover alone" shifts the
+  // pairing so page 1 sits by itself on the right and EVEN pages are on the left, like a printed book.
+  // A short row is padded with an invisible .pdf-spread-blank (kept the same size as its page by a
+  // ResizeObserver) so every page keeps the same column whether or not it has a partner yet. Below the
+  // reader's 820px breakpoint the spread is ignored — two pages on a phone would be unreadable.
+  const PDF_SPREAD_PAD = 16;
+  let pdfPage1W = 0;                    // page 1's width at scale 1: what a spread is sized to fit the pane with
+  let pdfLastRow = null;
+  let pdfLaidOutSpread = false;
+  let pdfBodyRO = null;
+  const pdfNarrowMQ = (typeof window.matchMedia === 'function') ? window.matchMedia('(max-width: 820px)') : null;
+  function pdfSpreadOn(){ return !!state.settings.pdfSpread && !(pdfNarrowMQ && pdfNarrowMQ.matches); }
+  function pdfSpreadCover(){ return !!state.settings.pdfSpreadCover; }
+  // In a spread, "100%" zoom means "two pages fit the pane" (capped at the single-page size).
+  function pdfBaseScale(){
+    if (!pdfSpreadOn() || !pdfPage1W) return PDF_BASE_SCALE;
+    const avail = textBody.clientWidth - 2 * PDF_SPREAD_PAD - 8;
+    return Math.max(0.3, Math.min(PDF_BASE_SCALE, avail / (2 * pdfPage1W)));
+  }
+  function cssScale(){ return pdfBaseScale() * pdfZoom; }
+
+  const pdfSpreadRO = (IS_PDF && typeof ResizeObserver !== 'undefined') ? new ResizeObserver(entries => {
+    for (const e of entries) {
+      const row = e.target.parentElement;
+      if (!row || !row.classList.contains('pdf-spread')) continue;
+      row.querySelectorAll(':scope > .pdf-spread-blank').forEach(b => {
+        b.style.width = e.target.offsetWidth + 'px'; b.style.height = e.target.offsetHeight + 'px';
+      });
+    }
+  }) : null;
+  function pdfIsLeftPage(n){ return pdfSpreadCover() ? n % 2 === 0 : n % 2 === 1; }
+  function placePdfPageWrap(n, wrap){
+    if (!pdfSpreadOn()) { textBody.appendChild(wrap); return; }
+    const blank = () => el('div', { class:'pdf-spread-blank', 'aria-hidden':'true' });
+    if (pdfIsLeftPage(n)) {
+      const row = el('div', { class:'pdf-spread', 'data-right-for':String(n + 1) });
+      row.append(wrap, blank());
+      textBody.appendChild(row); pdfLastRow = row;
+    } else if (pdfLastRow && pdfLastRow.dataset.rightFor === String(n)) {
+      pdfLastRow.replaceChild(wrap, pdfLastRow.querySelector(':scope > .pdf-spread-blank'));
+      delete pdfLastRow.dataset.rightFor;
+    } else {                                                  // a right-hand page with no left partner (the cover)
+      const row = el('div', { class:'pdf-spread' });
+      row.append(blank(), wrap);
+      textBody.appendChild(row); pdfLastRow = row;
+    }
+    if (pdfSpreadRO) pdfSpreadRO.observe(wrap);
+  }
+  // Re-flow the already-rendered pages into the current layout (mode or pairing changed) without
+  // re-rasterising from scratch, keeping the reading position.
+  async function relayoutPdf(){
+    if (!pdfDoc) return;
+    const here = pdfPageInfoAt(textBody, '.pdf-page-wrap');
+    const wraps = Array.from(textBody.querySelectorAll('.pdf-page-wrap'));
+    const loadMore = textBody.querySelector('.pdf-load-more');
+    if (pdfSpreadRO) pdfSpreadRO.disconnect();
+    wraps.forEach(w => w.remove());
+    textBody.querySelectorAll('.pdf-spread').forEach(r => r.remove());
+    pdfLastRow = null;
+    pdfLaidOutSpread = pdfSpreadOn();
+    wraps.forEach(w => placePdfPageWrap(parseInt(w.dataset.page, 10), w));
+    if (loadMore) textBody.appendChild(loadMore);
+    await applyInstantPdfZoomCss();
+    clearTimeout(pdfZoomRerenderTimer);
+    pdfZoomRerenderTimer = setTimeout(rerenderPdfPagesAtCurrentZoom, 220);
+    if (here) scrollContainerToPageFrac(textBody, '.pdf-page-wrap', here.page, here.frac);
+    maybeAutoLoadPdfPages();
+  }
+
+  // ── Auto-load: with Settings → "Auto-load PDF pages" on, render the next batch as soon as the reader
+  // is within one page-height of the end of what's loaded, instead of waiting for the Load-more button.
+  let pdfAutoBusy = false;
+  function pdfAutoLoadOn(){ return state.settings.pdfAutoLoad === true; }
+  function maybeAutoLoadPdfPages(){
+    if (!pdfDoc || !pdfAutoLoadOn() || pdfAutoBusy || pdfRenderedPages >= pdfDoc.numPages) return;
+    const wraps = textBody.querySelectorAll('.pdf-page-wrap');
+    const last = wraps[wraps.length - 1];
+    if (!last) return;
+    const remaining = textBody.scrollHeight - textBody.scrollTop - textBody.clientHeight;
+    if (remaining > (last.offsetHeight || textBody.clientHeight)) return;
+    pdfAutoBusy = true;
+    loadMorePdfPages().finally(() => { pdfAutoBusy = false; requestAnimationFrame(maybeAutoLoadPdfPages); });
+  }
   function effectiveRenderScale(){ return cssScale() * (window.devicePixelRatio || 1); }
 
   async function ensurePdfJs() {
@@ -1097,18 +1227,26 @@ function openLibraryReader(sourceId) {
       wrap.appendChild(el('div',{class:'pdf-page-badge'},`${pageNum} / ${pdfDoc.numPages}`));
       const canvas = document.createElement('canvas');
       wrap.appendChild(canvas);
-      textBody.appendChild(wrap);
+      placePdfPageWrap(pageNum, wrap);
       await renderPdfPageCanvas(pageNum, wrap, canvas);
       await addPdfLinkLayer(pageNum, page, wrap);
 
-      // Extract this page's text once and reuse it both for the sidebar and for the
-      // char-offset map — built with the exact same join logic as extractPDFText()
-      // (used to populate source.content on import) so offsets line up 1:1.
-      const textContent = await page.getTextContent();
-      const pageStr = textContent.items.map(x=>x.str).join(' ') + '\n';
-      pdfPageOffsets[pageNum] = pdfRunningOffset;
-      pdfPageTextLengths[pageNum] = pageStr.length;
-      pdfRunningOffset += pageStr.length;
+      // Page text for the sidebar and the char-offset map. Sources imported with text recovery
+      // (pdfTextVer 2) keep per-page offsets: the page is simply sliced back out of source.content, so
+      // the sidebar is by construction the text bookmarks/citations index into. Older sources re-extract
+      // with the legacy join, which matches how their source.content was built.
+      let pageStr;
+      if (pdfStoredOffsets) {
+        pageStr = source.content.slice(pdfStoredOffsets[pageNum - 1], pdfStoredOffsets[pageNum]);
+        pdfPageOffsets[pageNum] = pdfStoredOffsets[pageNum - 1];
+        pdfPageTextLengths[pageNum] = pageStr.length;
+      } else {
+        const textContent = await page.getTextContent();
+        pageStr = textContent.items.map(x=>x.str).join(' ') + '\n';
+        pdfPageOffsets[pageNum] = pdfRunningOffset;
+        pdfPageTextLengths[pageNum] = pageStr.length;
+        pdfRunningOffset += pageStr.length;
+      }
 
       if (pdfTextSidebar) {
         const pageSec = el('div', { class:'pdf-text-page', 'data-page':String(pageNum) });
@@ -1140,7 +1278,7 @@ function openLibraryReader(sourceId) {
     const next = Math.min(pdfDoc.numPages, Math.max(pdfRenderedPages + PDF_PAGE_BATCH, upTo));
     await renderPdfPages(pdfRenderedPages + 1, next);
     if (pdfLoadingEl) { pdfLoadingEl.remove(); pdfLoadingEl = null; }
-    if (next < pdfDoc.numPages) {
+    if (next < pdfDoc.numPages && !pdfAutoLoadOn()) {
       const rem = pdfDoc.numPages - next;
       const loadMoreBtn = el('div', { class: 'pdf-load-more' },
         el('button', { class:'pdf-load-more-btn', onclick: loadMorePdfPages },
@@ -1155,19 +1293,21 @@ function openLibraryReader(sourceId) {
   // debounce a real re-render at the new (vector-sourced) resolution so it sharpens up a
   // moment later instead of staying blurry — the same two-step trick desktop PDF readers use.
   function applyInstantPdfZoomCss() {
-    if (!pdfDoc) return;
+    if (!pdfDoc) return Promise.resolve();
+    const jobs = [];
     textBody.querySelectorAll('.pdf-page-wrap').forEach(wrap => {
       const pageNum = parseInt(wrap.dataset.page, 10);
       const canvas = wrap.querySelector('canvas');
       if (!canvas) return;
-      pdfDoc.getPage(pageNum).then(page => {
+      jobs.push(pdfDoc.getPage(pageNum).then(page => {
         const v = page.getViewport({ scale: cssScale() });
         wrap.style.width = Math.floor(v.width) + 'px';
         wrap.style.height = Math.floor(v.height) + 'px';
         canvas.style.width = Math.floor(v.width) + 'px';
         canvas.style.height = Math.floor(v.height) + 'px';
-      });
+      }));
     });
+    return Promise.all(jobs);
   }
   let pdfZoomRerenderTimer = null;
   async function rerenderPdfPagesAtCurrentZoom() {
@@ -1872,12 +2012,38 @@ function openLibraryReader(sourceId) {
     zoomControls=el('div',{style:'display:flex;align-items:center;gap:1px;background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.1);border-radius:8px;padding:2px;flex-shrink:0'},zoomOutBtn,zoomLabel,zoomInBtn);
   }
 
+  // Page layout controls — PDF only, desktop only (the spread is ignored on narrow screens).
+  // Persisted in Settings (pdfSpread / pdfSpreadCover) so the choice sticks across sources.
+  let spreadControls=null, updateSpreadUi=()=>{};
+  if(IS_PDF){
+    const svg=(inner)=>{ const w=document.createElement('span'); w.style.display='inline-flex';
+      w.innerHTML='<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true">'+inner+'</svg>'; return w; };
+    const oneBtn=el('button',{class:'pdf-seg-btn',title:'Single page',onclick:()=>setPdfSpread(false)},svg('<rect x="7" y="4" width="10" height="16" rx="1.5"/>'));
+    const twoBtn=el('button',{class:'pdf-seg-btn',title:'Two-page spread',onclick:()=>setPdfSpread(true)},svg('<rect x="2.5" y="5" width="9" height="14" rx="1.5"/><rect x="12.5" y="5" width="9" height="14" rx="1.5"/>'));
+    const coverBtn=el('button',{class:'pdf-seg-btn pdf-seg-text',title:'Show page 1 alone on the right, so even pages sit on the left (like a printed book)',onclick:()=>setPdfSpread(undefined,!pdfSpreadCover())},'Cover alone');
+    spreadControls=el('div',{class:'pdf-seg reader-desktop-only',role:'group','aria-label':'Page layout'},oneBtn,twoBtn,coverBtn);
+    updateSpreadUi=()=>{
+      const on=!!state.settings.pdfSpread, cov=!!state.settings.pdfSpreadCover;
+      oneBtn.classList.toggle('active',!on); twoBtn.classList.toggle('active',on);
+      oneBtn.setAttribute('aria-pressed',String(!on)); twoBtn.setAttribute('aria-pressed',String(on));
+      coverBtn.style.display=on?'':'none'; coverBtn.classList.toggle('active',cov); coverBtn.setAttribute('aria-pressed',String(cov));
+    };
+    updateSpreadUi();
+  }
+  function setPdfSpread(on,cover){
+    if(on!==undefined) state.settings.pdfSpread=!!on;
+    if(cover!==undefined) state.settings.pdfSpreadCover=!!cover;
+    scheduleSave(); updateSpreadUi(); relayoutPdf();
+  }
+
   function closeReader() {
     _pauseReadingTimer();
     scheduleSave(); // persist timeSpentSec
     window.removeEventListener('blur',  _onReaderBlur);
     window.removeEventListener('focus', _onReaderFocus);
     document.removeEventListener('keydown', onPdfLinkKey);
+    if (pdfSpreadRO) pdfSpreadRO.disconnect();
+    if (pdfBodyRO) pdfBodyRO.disconnect();
     saveAutoBookmark();
     closeAnnotPopover();
     clearTimeout(annotPopoverTimer);
@@ -1931,6 +2097,7 @@ function openLibraryReader(sourceId) {
     ),
     el('div',{class:'ui-action-group',style:'display:flex;align-items:center;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end'},
       zoomControls,
+      spreadControls,
       editToggleBtn,
       editSaveBtn,
       editCancelBtn,
@@ -2011,12 +2178,43 @@ function openLibraryReader(sourceId) {
   let onSidebarResizeMove = null;
   let onSidebarResizeEnd = null;
   if (IS_PDF) {
-    pdfSidebarResizeHandle = el('div', { id:'pdf-text-sidebar-resize', title:'Drag to resize' });
-    let dragStartX = 0, dragStartWidth = 0;
+    // Drag the bar to resize. Drag it (almost) all the way right and the panel snaps shut, leaving a small
+    // pull tab on the right edge; click or drag the tab to bring it back at its last width.
+    const COLLAPSE_BELOW = 150;
+    const clampW = (w) => Math.min(PDF_SIDEBAR_MAX_WIDTH, Math.max(PDF_SIDEBAR_MIN_WIDTH, w));
+    const HINT_OPEN = 'Drag to resize · drag fully right to hide';
+    let collapsed = false, lastWidth = pdfSidebarWidth;
+    try { collapsed = localStorage.getItem('scima_pdf_text_sidebar_collapsed') === '1'; } catch (e) { /* storage unavailable */ }
+    pdfSidebarResizeHandle = el('div', { id:'pdf-text-sidebar-resize', title:HINT_OPEN, role:'separator', 'aria-orientation':'vertical', 'aria-label':'Resize extracted text panel', tabindex:'0' });
+    const persistWidth = () => { try { localStorage.setItem('scima_pdf_text_sidebar_width', String(Math.round(lastWidth))); } catch (e) { /* width just won't persist */ } };
+    const applyCollapsed = (c, silent) => {
+      collapsed = c;
+      pdfTextSidebar.classList.toggle('collapsed', c);
+      pdfSidebarResizeHandle.classList.toggle('collapsed', c);
+      pdfSidebarResizeHandle.classList.remove('will-collapse');
+      pdfSidebarResizeHandle.title = c ? 'Show extracted text' : HINT_OPEN;
+      pdfSidebarResizeHandle.setAttribute('role', c ? 'button' : 'separator');
+      pdfSidebarResizeHandle.setAttribute('aria-label', c ? 'Show extracted text' : 'Resize extracted text panel');
+      if (!c) pdfTextSidebar.style.width = lastWidth + 'px';
+      if (!silent) {
+        try { localStorage.setItem('scima_pdf_text_sidebar_collapsed', c ? '1' : '0'); } catch (e) { /* not persisted */ }
+        textBody.dispatchEvent(new Event('scroll'));          // re-sync the text pane to the canvas after it was hidden
+      }
+    };
+    if (collapsed) applyCollapsed(true, true);
+
+    let dragStartX = 0, dragStartWidth = 0, raw = 0, moved = false;
     onSidebarResizeMove = (e) => {
       const dx = dragStartX - e.clientX;
-      const newWidth = Math.min(PDF_SIDEBAR_MAX_WIDTH, Math.max(PDF_SIDEBAR_MIN_WIDTH, dragStartWidth + dx));
-      pdfTextSidebar.style.width = newWidth + 'px';
+      if (Math.abs(dx) > 3) moved = true;
+      if (!moved) return;
+      raw = dragStartWidth + dx;
+      const w = Math.min(PDF_SIDEBAR_MAX_WIDTH, Math.max(0, raw));
+      if (pdfTextSidebar.classList.contains('collapsed')) {   // dragging out of the tab: reveal the panel live
+        pdfTextSidebar.classList.remove('collapsed'); pdfSidebarResizeHandle.classList.remove('collapsed');
+      }
+      pdfTextSidebar.style.width = w + 'px';
+      pdfSidebarResizeHandle.classList.toggle('will-collapse', raw < COLLAPSE_BELOW);
     };
     onSidebarResizeEnd = () => {
       document.removeEventListener('mousemove', onSidebarResizeMove);
@@ -2024,18 +2222,28 @@ function openLibraryReader(sourceId) {
       pdfSidebarResizeHandle.classList.remove('dragging');
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
-      try { localStorage.setItem('scima_pdf_text_sidebar_width', String(parseInt(pdfTextSidebar.style.width, 10))); }
-      catch (e) { /* localStorage unavailable — width just won't persist */ }
+      if (!moved) applyCollapsed(!collapsed);                  // a plain click on the bar/tab toggles
+      else if (raw < COLLAPSE_BELOW) applyCollapsed(true);
+      else { lastWidth = clampW(raw); persistWidth(); applyCollapsed(false); }
     };
     pdfSidebarResizeHandle.addEventListener('mousedown', (e) => {
       e.preventDefault();
-      dragStartX = e.clientX;
-      dragStartWidth = pdfTextSidebar.getBoundingClientRect().width;
+      dragStartX = e.clientX; moved = false; raw = 0;
+      dragStartWidth = collapsed ? 0 : pdfTextSidebar.getBoundingClientRect().width;
+      if (!collapsed) lastWidth = clampW(dragStartWidth);
       pdfSidebarResizeHandle.classList.add('dragging');
       document.body.style.cursor = 'col-resize';
       document.body.style.userSelect = 'none';
       document.addEventListener('mousemove', onSidebarResizeMove);
       document.addEventListener('mouseup', onSidebarResizeEnd);
+    });
+    pdfSidebarResizeHandle.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); applyCollapsed(!collapsed); }
+      else if (!collapsed && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+        e.preventDefault();
+        lastWidth = clampW(lastWidth + (e.key === 'ArrowLeft' ? 24 : -24));
+        pdfTextSidebar.style.width = lastWidth + 'px'; persistWidth();
+      }
     });
   }
 
@@ -2045,9 +2253,25 @@ function openLibraryReader(sourceId) {
     style.textContent = `
       .pdf-page-wrap { position:relative; margin:0 auto 16px; box-shadow:0 2px 16px rgba(0,0,0,0.5); }
       .pdf-page-badge { position:absolute; top:6px; right:8px; font-size:10px; background:rgba(0,0,0,0.5); color:#fff; padding:2px 6px; border-radius:4px; z-index:2; pointer-events:none; }
-      .pdf-link-layer { position:absolute; inset:0; z-index:1; pointer-events:none; }
-      .pdf-link { position:absolute; display:block; pointer-events:auto; cursor:pointer; border-radius:2px; outline:none; transition:background .12s, box-shadow .12s; }
-      .pdf-link:hover, .pdf-link:focus-visible { background:rgba(91,206,250,0.22); box-shadow:0 0 0 1px rgba(91,206,250,0.8); }
+      .pdf-link-layer { position:absolute; inset:0; z-index:1; pointer-events:none; mix-blend-mode:multiply; }
+      /* a faint glow at rest says "this is clickable"; multiply blending keeps the text under it crisp */
+      .pdf-link { position:absolute; display:block; pointer-events:auto; cursor:pointer; border-radius:3px; outline:none; background:rgba(56,152,236,0.07); box-shadow:0 0 6px 1px rgba(56,152,236,0.34); transition:background .14s, box-shadow .14s; }
+      .pdf-link:hover, .pdf-link:focus-visible { background:rgba(56,152,236,0.22); box-shadow:0 0 0 1px rgba(56,152,236,0.85), 0 0 10px 2px rgba(56,152,236,0.45); }
+      .pdf-spread { display:flex; justify-content:center; align-items:flex-start; gap:6px; margin:0 auto 16px; width:max-content; min-width:100%; box-sizing:border-box; padding:0 16px; }
+      .pdf-spread > .pdf-page-wrap { margin:0; flex:0 0 auto; }
+      .pdf-spread-blank { flex:0 0 auto; }
+      .pdf-seg { display:flex; align-items:center; gap:1px; background:rgba(255,255,255,0.07); border:1px solid rgba(255,255,255,0.1); border-radius:8px; padding:2px; flex-shrink:0; }
+      .pdf-seg-btn { background:transparent; border:none; color:var(--muted); height:26px; min-width:28px; padding:0 6px; cursor:pointer; font-size:11px; font-weight:700; font-family:inherit; display:flex; align-items:center; justify-content:center; border-radius:6px; }
+      .pdf-seg-btn:hover { color:var(--text); }
+      .pdf-seg-btn.active { background:rgba(91,206,250,0.2); color:var(--text); }
+      @media (min-width: 821px) {
+        #pdf-text-sidebar.collapsed { width:0 !important; padding:0 !important; border-left:none !important; overflow:hidden; visibility:hidden; }
+        #pdf-text-sidebar-resize.collapsed { position:absolute; right:0; top:50%; transform:translateY(-50%); width:20px; height:76px; border-radius:10px 0 0 10px; background:var(--surface2); border:1px solid var(--border); border-right:none; cursor:pointer; z-index:5; display:flex; align-items:center; justify-content:center; box-shadow:-2px 0 10px rgba(0,0,0,0.35); }
+        #pdf-text-sidebar-resize.collapsed::after, #pdf-text-sidebar-resize.collapsed:hover::after { content:'‹'; position:static; width:auto; background:none; color:var(--muted); font-size:20px; font-weight:700; line-height:1; border-radius:0; }
+        #pdf-text-sidebar-resize.collapsed:hover::after { color:var(--text); }
+      }
+      #pdf-text-sidebar-resize.will-collapse::after { background:rgba(244,114,182,0.75) !important; }
+      #pdf-text-sidebar-resize:focus-visible { outline:2px solid rgba(91,206,250,0.7); outline-offset:-2px; }
       .pdf-link-flash { position:absolute; left:4%; right:4%; height:26px; margin-top:-13px; border-radius:6px; background:rgba(91,206,250,0.28); box-shadow:0 0 0 2px rgba(91,206,250,0.85); pointer-events:none; z-index:1; animation:pdf-link-flash 1.6s ease-out forwards; }
       @keyframes pdf-link-flash { 0% { opacity:0; } 12% { opacity:1; } 100% { opacity:0; } }
       @media (prefers-reduced-motion: reduce) { .pdf-link-flash { animation:none; opacity:1; } }
@@ -2088,8 +2312,33 @@ function openLibraryReader(sourceId) {
       // 3.11 legacy pdf.js has no upstream eval-removal patch, so eval must
       // stay disabled or a crafted PDF executes JS in this origin.
       pdfDoc = await window.pdfjsLib.getDocument({ data: buf, isEvalSupported: false }).promise;
+      if (pdfStoredOffsets && pdfStoredOffsets.length !== pdfDoc.numPages + 1) pdfStoredOffsets = null;   // PDF no longer matches the stored map
+      try { pdfPage1W = (await pdfDoc.getPage(1)).getViewport({ scale: 1 }).width; } catch (e) { pdfPage1W = 0; }
+      pdfLaidOutSpread = pdfSpreadOn();
       await loadMorePdfPages();
       setupPdfScrollSync();
+      textBody.addEventListener('scroll', maybeAutoLoadPdfPages, { passive: true });
+      maybeAutoLoadPdfPages();
+      if (typeof ResizeObserver !== 'undefined') {
+        let lastW = textBody.clientWidth, t = null;
+        pdfBodyRO = new ResizeObserver(() => {
+          const w = textBody.clientWidth;
+          if (Math.abs(w - lastW) < 2) return;
+          lastW = w;
+          clearTimeout(t);
+          t = setTimeout(() => {
+            if (!pdfDoc) return;
+            if (pdfSpreadOn() !== pdfLaidOutSpread) relayoutPdf();                 // crossed the mobile breakpoint
+            else if (pdfSpreadOn()) {                                              // the spread is sized to the pane
+              applyInstantPdfZoomCss();
+              clearTimeout(pdfZoomRerenderTimer);
+              pdfZoomRerenderTimer = setTimeout(rerenderPdfPagesAtCurrentZoom, 220);
+              maybeAutoLoadPdfPages();
+            }
+          }, 120);
+        });
+        pdfBodyRO.observe(textBody);
+      }
     })();
 
     // Ctrl/Cmd + scroll wheel zoom, like every other PDF/image viewer

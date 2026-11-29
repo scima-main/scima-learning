@@ -172,6 +172,10 @@ const state = {
     algorithm: 'fsrs', autoSuspend: true, leechThreshold: 8,
     tts: false, dyslexia: false, highContrast: false, notifications: true, powerSaving: false,
     defineLang: 'en', showPinyin: true, singleWordDefinition: true,
+    // PDF reader/import (Settings → Library & Reading). pdfAutoLoad: render the next pages as you near the end
+    // instead of the Load-more button. pdfSpread/pdfSpreadCover: facing-page layout, page 1 alone so even pages
+    // are on the left. pdfRecoverMath: on import, rebuild equations as LaTeX where the PDF allows it.
+    pdfAutoLoad: false, pdfSpread: false, pdfSpreadCover: false, pdfRecoverMath: true,
     // Local LLM card generation (the ✨ AI Capture tab (Create Deck modal)) — talks to an OpenAI-
     // compatible chat-completions server running on the user's own machine (LM
     // Studio, Ollama's OpenAI-compat endpoint, llama.cpp server, etc.), never a

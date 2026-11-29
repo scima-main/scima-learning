@@ -105,3 +105,56 @@ def make_linked_pdf(num_pages: int = 9) -> bytes:
 
 def linked_pdf_data_url(num_pages: int = 9) -> str:
     return "data:application/pdf;base64," + base64.b64encode(make_linked_pdf(num_pages)).decode()
+
+
+# ── maths fixture ────────────────────────────────────────────────────────────
+def _assemble(objs: dict) -> bytes:
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: dict[int, int] = {}
+    for oid in sorted(objs):
+        offsets[oid] = len(out)
+        out += f"{oid} 0 obj\n".encode() + objs[oid] + b"\nendobj\n"
+    xref_at = len(out)
+    size = max(objs) + 1
+    out += f"xref\n0 {size}\n".encode() + b"0000000000 65535 f \n"
+    for oid in range(1, size):
+        out += f"{offsets[oid]:010d} 00000 n \n".encode()
+    out += (f"trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n").encode()
+    return bytes(out)
+
+
+def make_math_pdf() -> bytes:
+    """One page laid out the way typeset maths is: separate positioned runs, a drawn fraction bar.
+
+        Consider the relation below.
+                         a
+                  y  =  ---                 (1)
+                         b
+        where x² is small.
+
+    Expected recovery: a display line  $$y = \\frac{a}{b}$$ (1)  and inline  $x^{2}$.
+    """
+    def t(x, y, size, s):
+        return f"BT /F1 {size} Tf {x} {y} Td ({_esc(s)}) Tj ET"
+    lines = [
+        t(72, 700, 12, "Consider the relation below."),
+        t(250, 393.5, 12, "y"), t(262, 393.5, 12, "="),
+        t(300, 400, 12, "a"), t(300, 386, 12, "b"),
+        "0.5 w 296 396.5 m 308 396.5 l S",                    # the fraction bar: a stroked rule, not text
+        t(480, 393.5, 12, "(1)"),
+        t(72, 340, 12, "where"), t(106, 340, 12, "x"), t(112.5, 344.5, 8.5, "2"), t(122, 340, 12, "is small."),
+    ]
+    stream = "\n".join(lines).encode()
+    objs = {
+        1: b"<< /Type /Catalog /Pages 2 0 R >>",
+        2: b"<< /Type /Pages /Count 1 /Kids [4 0 R] >>",
+        3: b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        4: (f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {PAGE_W} {PAGE_H}] "
+            f"/Resources << /Font << /F1 3 0 R >> >> /Contents 5 0 R >>").encode(),
+        5: b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+    }
+    return _assemble(objs)
+
+
+def math_pdf_data_url() -> str:
+    return "data:application/pdf;base64," + base64.b64encode(make_math_pdf()).decode()

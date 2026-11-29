@@ -1,4 +1,12 @@
-# CHANGELOG (last updated 28th November 2026, UTC)
+# CHANGELOG (last updated 29th November 2026, UTC)
+
+#### VERSION 2026.11.02-ALPHA	
+
+- internal pdf links now glow faintly 
+- two-page spread for PDFs
+- the library extracted-text panel can be hidden
+- auto-load pdf pages as you near the end of what is loaded option in settings
+- in newly imported PDFs equations are rebuilt as LaTeX in the extracted text. existing sources untouched
 
 #### VERSION 2026.11.01-ALPHA	
 
