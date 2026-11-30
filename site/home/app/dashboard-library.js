@@ -1182,8 +1182,7 @@ function renderSmgenGenerator(wrap, defaultFolderId) {
   const pagesSel = el('select', { class: 'u-input', 'aria-label': 'Page budget' });
   [1, 2, 3, 4].forEach(n => { const o = el('option', { value: String(n), class: 'u-bg' }, `${n} page${n === 1 ? '' : 's'}`); if (n === 2) o.selected = true; pagesSel.appendChild(o); });
   const paperSel = el('select', { class: 'u-input', 'aria-label': 'Paper size' });
-  const defLetter = /^en-(US|CA)\b|^es-MX\b/i.test(navigator.language || '');
-  [['a4', 'A4'], ['letter', 'US Letter']].forEach(([v, l]) => { const o = el('option', { value: v, class: 'u-bg' }, l); if ((v === 'letter') === defLetter) o.selected = true; paperSel.appendChild(o); });
+  [['a4', 'A4'], ['letter', 'US Letter']].forEach(([v, l]) => { const o = el('option', { value: v, class: 'u-bg' }, l); o.selected = v === 'a4'; paperSel.appendChild(o); });
   const extraField = createField('Extra instructions (optional)', 'text', 'e.g. AQA A-level, UK spelling, focus on calculations');
   const promptFallback = el('textarea', { readonly: true, rows: '6', style: 'display:none;margin-top:8px;font-family:monospace;font-size:11px;' + taStyle });
   loadSmgenPrompt().catch(() => {});                                // warm the cache so the Copy click needs no network (clipboard needs the user gesture)
@@ -1268,7 +1267,7 @@ function renderSmgenGenerator(wrap, defaultFolderId) {
   resultBox.append(statusEl, warnEl, previewHost, el('div', { style: 'margin-top:10px' }, nameField), addBtn, dlRow);
 
   wrap.append(
-    el('div', { class: 'u-muted-11', style: 'margin-bottom:12px;line-height:1.5' }, 'Describe a topic, copy the prompt into any chat AI (ChatGPT, Claude, Gemini…), paste its JSON reply back, and the Library builds a printable cram-sheet PDF — entirely in your browser.'),
+    el('div', { class: 'u-muted-11', style: 'margin-bottom:12px;line-height:1.5' }, 'Describe a topic, copy the prompt into any chat AI (ChatGPT, Gemini, Qwen, Claude, etc.), alongside any supporting files you may wish to use, paste its JSON reply back, and the Library builds a printable cram-sheet PDF — entirely in your browser.'),
     lab('1 · What should it cover?'), topicArea,
     el('div', { class: 'grid-2', style: 'margin-top:10px' }, el('div', { class: 'field' }, el('label', {}, 'Length'), pagesSel), el('div', { class: 'field' }, el('label', {}, 'Paper'), paperSel)),
     extraField, copyBtn, promptFallback,
