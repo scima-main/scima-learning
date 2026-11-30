@@ -14,7 +14,17 @@
    changed. Requires lib/epub-parser.bundle.js, lib/mobi-parser.bundle.js,
    and lib/process-shim.js (a browser polyfill for the Node `process` global
    the epub parser's bundled path-resolution code expects) to be loaded
-   before this file — see dashboard.html's script order. */
+   before this file — see dashboard.html's script order.
+
+   SMGEN IMPORT: `.smgen.json` study sheets (and `.smgen` packs) are converted
+   to PDF in the browser by lib/smgen.min.js (SMgen JS — lazily loaded, ~0.8 MB,
+   only when such a file is picked) and then flow through the ordinary PDF path
+   (extract text, store the PDF blob, render in the reader). See
+   smgenToPdfFile() / libraryFileFrom() below.
+
+   AI CRAM SHEET: Add Source also has a "✨ AI Cram Sheet" pill tab (renderSmgenGenerator)
+   — copy a prompt (shared/smgen-llm-prompt.md + a request block) into any chat AI, paste
+   the JSON reply back, and SMgen builds the PDF locally; see the block above it. */
 
 /* ── Book-HTML sanitizer (S2 hardening) ────────────────────────────────
    EPUB/MOBI spine parts are third-party HTML: a shared or downloaded ebook
@@ -300,6 +310,76 @@ async function extractMOBIText(file) {
   })));
 
   return { content: text.trim(), chapters, htmlChapters };
+}
+
+/* ── SMgen (.smgen.json / .smgen) → PDF ────────────────────────────────
+   SMgen documents are a JSON IR for study sheets; lib/smgen.min.js (dependency-free,
+   deterministic) lays them out and writes a PDF with embedded fonts. We convert at
+   FILE-PICK time, before anything else looks at the file, so the rest of the Library
+   (text extraction, PDF blob storage, reader, bookmarks, citations) sees an ordinary
+   PDF and needs no SMgen awareness at all. */
+const SMGEN_FILE_RE = /\.smgen(\.json)?$/i;
+function isSmgenFile(file) { return !!(file && file.name && SMGEN_FILE_RE.test(file.name)); }
+
+let _smgenLibPromise = null;
+function ensureSmgenLib() {
+  if (window.SMgen && typeof window.SMgen.render === 'function') return Promise.resolve(window.SMgen);
+  if (!_smgenLibPromise) {
+    _smgenLibPromise = new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = assetUrl('lib/smgen.min.js');
+      s.onload = () => (window.SMgen && typeof window.SMgen.render === 'function') ? res(window.SMgen) : rej(new Error('SMgen engine failed to initialise'));
+      s.onerror = () => rej(new Error('Could not load the SMgen engine (lib/smgen.min.js)'));
+      document.head.appendChild(s);
+    }).catch(e => { _smgenLibPromise = null; throw e; });   // allow a retry after a transient failure
+  }
+  return _smgenLibPromise;
+}
+
+// Compact, human-readable summary of an SmgenError's diagnostics (schema / lint / asset problems).
+function smgenErrorMessage(e) {
+  const errs = (e && Array.isArray(e.diagnostics) ? e.diagnostics : []).filter(d => d && d.severity === 'error');
+  if (!errs.length) return (e && e.message) || String(e);
+  const shown = errs.slice(0, 3).map(d => (d.path ? d.path + ': ' : '') + d.message).join('; ');
+  return (e.message ? e.message + ' — ' : '') + shown + (errs.length > 3 ? ` (+${errs.length - 3} more)` : '');
+}
+
+// Convert an SMgen file to a PDF File. Resolves { file, title, pages, warning }.
+// The sheet is rendered with its own settings; if its page target can't be met the engine refuses to
+// write a PDF, so we retry in draft mode (a library import should keep the content, not fail on layout)
+// and report that in `warning`. Schema/lint errors throw an Error whose message lists the problems.
+async function smgenToPdfFile(file) {
+  const SM = await ensureSmgenLib();
+  const isPack = /\.smgen$/i.test(file.name);                       // a .smgen pack is a zip: pass raw bytes
+  const input = isPack ? new Uint8Array(await file.arrayBuffer()) : await file.text();
+  if (!isPack && !input.trim()) throw new Error('File appears to be empty');
+  let r, warning = '';
+  try {
+    r = SM.render(input);
+    if (!r.pdf) { r = SM.render(input, { draft: true }); warning = 'page target not met — imported as a draft layout'; }
+  } catch (e) { throw new Error(smgenErrorMessage(e)); }
+  if (!r || !r.pdf) throw new Error('SMgen produced no PDF');
+  let title = '';
+  try {
+    let d;
+    if (isPack) {                                                   // pack = zip: manifest.json names the entrypoint document
+      const files = SM.unpack(input), dec = new TextDecoder();
+      const man = files['manifest.json'] ? JSON.parse(dec.decode(files['manifest.json'])) : {};
+      const entry = files[man.entrypoint || 'document.json'];
+      d = entry ? SM.parse(dec.decode(entry)) : null;
+    } else d = SM.parse(input);
+    title = (d && d.meta && typeof d.meta.title === 'string') ? d.meta.title.trim() : '';
+  } catch (e) { /* the title is only a convenience for prefilling the name field */ }
+  const stem = file.name.replace(SMGEN_FILE_RE, '') || 'sheet';
+  const pdfFile = new File([r.pdf], stem + '.pdf', { type: 'application/pdf' });
+  return { file: pdfFile, title, pages: r.pages, warning };
+}
+
+// Single entry point for the file pickers: SMgen files become PDF Files, everything else passes through.
+// Resolves { file, title, pages, warning } (title/pages/warning only set for converted files).
+async function libraryFileFrom(file) {
+  if (!isSmgenFile(file)) return { file };
+  return await smgenToPdfFile(file);
 }
 
 async function extractFileText(file, opts) {
@@ -765,12 +845,22 @@ function openImportSourceModal(defaultFolderId) {
 
     const srcZoneNameEl = el('div',{class:'pdf-zone-name',style:'font-size:13px;font-weight:700'},'Source file');
     const srcZone = el('label',{class:'pdf-zone'},
-      el('input',{type:'file',accept:'.pdf,.txt,.epub,.mobi',onchange: e=>{
-        const file = e.target.files?.[0]; if(!file) return;
-        _sourceFile = file; srcZoneNameEl.textContent = file.name; updatePreview();
+      el('input',{type:'file',accept:'.pdf,.txt,.epub,.mobi,.smgen.json,.smgen',onchange: async e=>{
+        const raw = e.target.files?.[0]; if(!raw) return;
+        let file = raw, conv = null;
+        if(isSmgenFile(raw)) {
+          setStatus('⏳ Converting SMgen sheet to PDF…', false);
+          try { conv = await libraryFileFrom(raw); file = conv.file; }
+          catch(err) { setErr('Could not convert SMgen file: ' + (err?.message || String(err))); e.target.value=''; return; }
+        }
+        _sourceFile = file; srcZoneNameEl.textContent = raw.name; updatePreview();
+        if(conv) {
+          if(conv.title && !nameField.querySelector('input').value.trim()) nameField.querySelector('input').value = conv.title;
+          setStatus(`✓ SMgen sheet converted to PDF · ${nOf(conv.pages,'page')}${conv.warning ? ' · ' + conv.warning : ''}`);
+        }
       }}),
       el('div',{style:'font-size:22px'},scIcon('file-text')), srcZoneNameEl,
-      el('div',{class:'u-muted-11'},'.txt .pdf .epub .mobi')
+      el('div',{class:'u-muted-11'},'.txt .pdf .epub .mobi .smgen.json')
     );
     const modZoneNameEl = el('div',{class:'pdf-zone-name',style:'font-size:13px;font-weight:700'},'modifications.json');
     const modZone = el('label',{class:'pdf-zone'},
@@ -941,12 +1031,276 @@ function openImportSourceModal(defaultFolderId) {
   });
 }
 
+/* ── AI Cram Sheet (Add Source → "✨ AI Cram Sheet" pill tab) ───────────────
+   Copy / Paste workflow for people without an API: the tab builds one prompt
+   (shared/smgen-llm-prompt.md = the SMgen authoring manual, rewritten for a chat LLM
+   that has no CLI, + a short request block with topic, page budget and paper), the
+   user pastes it into any chat AI, pastes the JSON reply back, and lib/smgen.min.js
+   validates it and renders the PDF locally. Failures come back as a ready-to-paste
+   "fix request" so the AI can repair its own JSON. The finished sheet is added to the
+   Library as an ordinary PDF source (same path as a .smgen.json import). */
+let _smgenPromptPromise = null;
+function loadSmgenPrompt() {
+  if (!_smgenPromptPromise) {
+    _smgenPromptPromise = fetch(assetUrl('shared/smgen-llm-prompt.md'), { cache: 'no-cache' })
+      .then(r => { if (!r.ok) throw new Error('prompt file HTTP ' + r.status); return r.text(); })
+      .catch(e => { _smgenPromptPromise = null; throw e; });
+  }
+  return _smgenPromptPromise;
+}
+
+function buildSmgenRequestText({ topic, pages, paper, extra }) {
+  const lo = pages * 50, hi = pages * 70;
+  return '\n\n---\n## THIS REQUEST\n' +
+    `Page budget: exactly ${pages} page${pages === 1 ? '' : 's'} → "fit":{"targetPages":${pages},"fill":true,"onOverflow":"drop"} (about ${lo}-${hi} one-line items in total).\n` +
+    `Paper: ${paper === 'letter' ? 'US Letter → "page":{"size":"letter",...}' : 'A4 → "page":{"size":"a4",...}'}\n` +
+    (extra ? `Extra instructions: ${extra}\n` : '') +
+    `\nSource material / topic:\n<<<\n${topic}\n>>>\n\nNow reply with the single \`\`\`json block and nothing else.`;
+}
+
+// Pulls the JSON object out of a chat reply: prefers the longest fenced block, else first "{" … last "}".
+function extractSmgenJsonText(raw) {
+  raw = String(raw || '').trim();
+  if (!raw) return '';
+  const fences = [...raw.matchAll(/```[a-zA-Z]*\s*\n?([\s\S]*?)```/g)].map(m => m[1].trim()).filter(t => t.includes('{'));
+  const cand = fences.length ? fences.sort((a, b) => b.length - a.length)[0] : raw;
+  const a = cand.indexOf('{'), b = cand.lastIndexOf('}');
+  if (a < 0) return '';
+  return b > a ? cand.slice(a, b + 1) : cand.slice(a).replace(/`+\s*$/, '');   // no closing brace at all → keep it so the parse error can say "cut off"
+}
+
+function smgenDiagLines(diags, max = 12) {
+  const errs = (diags || []).filter(d => d && d.severity === 'error');
+  const lines = errs.slice(0, max).map(d => `${d.path || '/'}: ${d.message}${d.fix ? ' (suggested fix: ' + JSON.stringify(d.fix) + ')' : ''}`);
+  if (errs.length > max) lines.push(`…and ${errs.length - max} more`);
+  return lines;
+}
+
+// Resolves { doc, jsonText, pdfFile, pages, warnings[], fixes } or throws an Error carrying .smgenLines / .smgenKind
+// ('parse' | 'schema' | 'fit') so the pane can offer a precise fix request.
+async function buildSheetFromReply(raw, SM) {
+  const fail = (kind, msg, lines) => Object.assign(new Error(msg), { smgenKind: kind, smgenLines: lines || [] });
+  const text = extractSmgenJsonText(raw);
+  if (!text) throw fail('parse', 'No JSON object found in that reply — paste the AI’s full answer (the ```json block).');
+  let doc;
+  try { doc = SM.parse(text); }
+  catch (e) {
+    // Chat models often hit their output limit mid-document: unbalanced braces/brackets mean "cut off", not "typo".
+    const depth = (text.match(/[{\[]/g) || []).length - (text.match(/[}\]]/g) || []).length;
+    const cut = depth > 0;
+    throw Object.assign(fail('parse', cut ? 'The reply looks cut off — it ends before the JSON is complete. Ask the AI to resend the complete document (a little more concise if needed).'
+                                           : 'The reply is not valid JSON: ' + (e.message || e), cut ? [] : [String(e.message || e)]), { smgenTruncated: cut });
+  }
+  if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw fail('parse', 'Expected a JSON object (the sheet document).');
+
+  const warnings = []; let fixes = 0, r = null, fitErr = null;
+  const attempt = d => { r = SM.render(d); if (!r.pdf) r = null; return r; };
+  try { attempt(doc); }
+  catch (e) {
+    if (!e || !Array.isArray(e.diagnostics)) throw e;
+    let fixed = null;
+    try { const f = SM.fix(doc); if (f && f.doc) { fixed = f.doc; fixes = (f.applied || []).length; } } catch (_) { /* unfixable */ }
+    if (fixed && fixes) {
+      try { attempt(fixed); doc = fixed; }
+      catch (e2) { const lines = smgenDiagLines(e2.diagnostics || e.diagnostics); throw fail('schema', smgenErrorMessage(e2), lines); }
+    } else {
+      throw fail('schema', smgenErrorMessage(e), smgenDiagLines(e.diagnostics));
+    }
+  }
+  if (!r) {                                                         // valid, but the page budget can't be met
+    let fitRep = null; try { fitRep = SM.fit(doc); } catch (_) {}
+    const target = (fitRep && fitRep.targetPages) || (doc.fit && doc.fit.targetPages) || '?';
+    const actual = fitRep && fitRep.actualPages;
+    const sug = ((fitRep && fitRep.suggestions) || []).slice(0, 4).map(x => `remove ${x.patch && x.patch.path} (${x.reason || 'low priority'})`);
+    const lines = [`needs ${actual || 'more'} page(s) but the budget is ${target}`].concat(sug);
+    try { r = SM.render(doc, { draft: true }); } catch (e) { throw fail('fit', smgenErrorMessage(e), lines); }
+    warnings.push(`does not fit ${target} page(s) — built as a ${r.pages}-page draft`);
+    fitErr = fail('fit', warnings[0], lines);                        // surfaced as a warning + fix request; the draft itself is still usable
+  }
+  (r.report && r.report.diagnostics || []).filter(d => d.severity === 'warn').slice(0, 3).forEach(d => warnings.push((d.path ? d.path + ': ' : '') + d.message));
+  let title = ''; try { title = (doc.meta && typeof doc.meta.title === 'string') ? doc.meta.title.trim() : ''; } catch (_) {}
+  let jsonText; try { jsonText = JSON.stringify(SM.format(doc), null, 2); } catch (_) { jsonText = JSON.stringify(doc, null, 2); }
+  const stem = (title || 'cram-sheet').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'cram-sheet';
+  return { doc, jsonText, title, stem, pdfFile: new File([r.pdf], stem + '.pdf', { type: 'application/pdf' }), pages: r.pages, warnings, fixes, fitErr };
+}
+
+function smgenFixRequestText(err) {
+  const lines = (err.smgenLines || []).map(l => '- ' + l).join('\n');
+  if (err.smgenTruncated) return 'Your last reply was cut off before the JSON was complete. Reply again with the COMPLETE SMgen document in one ```json block and nothing else — keep it a little more concise so it fits.';
+  if (err.smgenKind === 'fit') {
+    return 'The SMgen sheet you wrote is valid but does not fit the page budget.\n' + lines +
+      '\n\nReduce the content (remove or merge the lowest-value blocks, lower their priority, or widen a span). Do NOT raise the page budget. Reply with the COMPLETE corrected document in one ```json block and nothing else.';
+  }
+  return 'The SMgen JSON you wrote failed validation. Fix exactly these problems, keep everything else, and reply with the COMPLETE corrected document in one ```json block and nothing else:\n' +
+    (lines || '- ' + err.message);
+}
+
+async function ensurePdfJsLib() {
+  if (window.pdfjsLib) return;
+  await new Promise((res, rej) => { const s = document.createElement('script'); s.src = assetUrl('lib/pdf.min.js'); s.onload = res; s.onerror = rej; document.head.appendChild(s); });
+  window.pdfjsLib.GlobalWorkerOptions.workerSrc = assetUrl('lib/pdf.worker.min.js');
+}
+
+// Small first-page preview with a pager; purely cosmetic, so every failure just leaves the box empty.
+async function renderSheetPreview(pdfFile, host) {
+  host.replaceChildren();
+  try {
+    await ensurePdfJsLib();
+    const pdf = await window.pdfjsLib.getDocument({ data: await pdfFile.arrayBuffer(), isEvalSupported: false }).promise;
+    let n = 1, chain = Promise.resolve();
+    const canvas = el('canvas', { class: 'smgen-preview-canvas', style: 'width:100%;border-radius:8px;border:1px solid var(--border);background:#fff;display:block' });
+    const label = el('span', { style: 'font-size:11px;color:var(--muted);flex:1;text-align:center' });
+    const draw = async () => {
+      const page = await pdf.getPage(n);
+      const w0 = page.getViewport({ scale: 1 }).width;
+      const vp = page.getViewport({ scale: (Math.min(host.clientWidth || 420, 560) / w0) * (window.devicePixelRatio || 1) });
+      canvas.width = vp.width; canvas.height = vp.height;
+      await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+      label.textContent = `Page ${n} of ${pdf.numPages}`;
+    };
+    const go = d => { const m = Math.min(pdf.numPages, Math.max(1, n + d)); if (m === n) return; n = m; chain = chain.then(draw).catch(() => {}); };
+    host.append(canvas, el('div', { style: 'display:flex;align-items:center;gap:8px;margin-top:6px' },
+      btn('‹', 'ghost', { small: true, ariaLabel: 'Previous page', onclick: () => go(-1) }), label,
+      btn('›', 'ghost', { small: true, ariaLabel: 'Next page', onclick: () => go(1) })));
+    await draw();
+  } catch (e) { host.replaceChildren(); }
+}
+
+function smgenDownload(blobParts, type, filename) {
+  const url = URL.createObjectURL(new Blob(blobParts, { type }));
+  const a = document.createElement('a'); a.href = url; a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 5000);
+}
+
+function renderSmgenGenerator(wrap, defaultFolderId) {
+  const lab = (t, top) => el('div', { style: `font-size:11px;color:var(--muted);font-weight:700;text-transform:uppercase;letter-spacing:0.05em;margin:${top ? 16 : 0}px 0 6px` }, t);
+  const taStyle = 'width:100%;padding:12px;border-radius:10px;background:rgba(255,255,255,0.04);border:1px solid var(--border);color:var(--text);font-size:13px;resize:vertical;font-family:inherit;box-sizing:border-box;outline:none';
+  let built = null;
+
+  // ── 1 · request ──────────────────────────────────────────────
+  const topicArea = el('textarea', { rows: '6', 'aria-label': 'Topic or notes for the cram sheet', placeholder: 'What should the sheet cover? Name the topic / syllabus points, or paste your notes…', style: taStyle });
+  const pagesSel = el('select', { class: 'u-input', 'aria-label': 'Page budget' });
+  [1, 2, 3, 4].forEach(n => { const o = el('option', { value: String(n), class: 'u-bg' }, `${n} page${n === 1 ? '' : 's'}`); if (n === 2) o.selected = true; pagesSel.appendChild(o); });
+  const paperSel = el('select', { class: 'u-input', 'aria-label': 'Paper size' });
+  const defLetter = /^en-(US|CA)\b|^es-MX\b/i.test(navigator.language || '');
+  [['a4', 'A4'], ['letter', 'US Letter']].forEach(([v, l]) => { const o = el('option', { value: v, class: 'u-bg' }, l); if ((v === 'letter') === defLetter) o.selected = true; paperSel.appendChild(o); });
+  const extraField = createField('Extra instructions (optional)', 'text', 'e.g. AQA A-level, UK spelling, focus on calculations');
+  const promptFallback = el('textarea', { readonly: true, rows: '6', style: 'display:none;margin-top:8px;font-family:monospace;font-size:11px;' + taStyle });
+  loadSmgenPrompt().catch(() => {});                                // warm the cache so the Copy click needs no network (clipboard needs the user gesture)
+
+  const copyBtn = btn([scIcon('clipboard'), ' Copy Prompt'], 'primary', { full: true, onclick: async () => {
+    const topic = topicArea.value.trim();
+    if (!topic) { showToast('Describe the topic first'); topicArea.focus(); return; }
+    let manual;
+    try { manual = await loadSmgenPrompt(); } catch (e) { showToast('Couldn’t load the prompt file — check your connection and retry'); return; }
+    const prompt = manual.trim() + buildSmgenRequestText({ topic, pages: Number(pagesSel.value) || 1, paper: paperSel.value, extra: extraField.querySelector('input').value.trim() });
+    if (await copyTextToClipboard(prompt)) { promptFallback.style.display = 'none'; showToast('Prompt copied — paste it into ChatGPT, Claude, Gemini, etc. ✨'); }
+    else { promptFallback.value = prompt; promptFallback.style.display = ''; promptFallback.select(); showToast('Couldn’t copy automatically — select the text below and copy it manually'); }
+  } });
+
+  // ── 2 · reply ────────────────────────────────────────────────
+  const replyArea = el('textarea', { rows: '6', 'aria-label': 'The AI’s JSON reply', placeholder: 'Paste the AI’s reply here (the ```json block is fine)…', style: taStyle });
+  const fileIn = el('input', { type: 'file', accept: '.json,.txt,.md,.smgen.json', style: 'display:none', onchange: async e => {
+    const f = e.target.files?.[0]; if (!f) return;
+    try { replyArea.value = await f.text(); showToast('File loaded — now Build Cram Sheet'); } catch (_) { showToast('Couldn’t read that file'); }
+    e.target.value = '';
+  } });
+
+  const errEl = el('div', { class: 'error-msg', style: 'display:none;white-space:pre-wrap;margin-top:10px' });
+  const fixBtn = btn([scIcon('clipboard'), ' Copy fix request for the AI'], 'ghost', { full: true, onclick: async () => {
+    if (!fixBtn._err) return;
+    if (await copyTextToClipboard(smgenFixRequestText(fixBtn._err))) showToast('Fix request copied — paste it into the same chat, then paste the new reply above');
+    else showToast('Couldn’t copy automatically');
+  } });
+  fixBtn.style.display = 'none'; fixBtn.style.marginTop = '8px';
+  const statusEl = el('div', { class: 'success-badge', style: 'display:none;margin-top:10px' });
+  const warnEl = el('div', { style: 'display:none;margin-top:6px;font-size:12px;color:var(--muted);white-space:pre-wrap' });
+  const previewHost = el('div', { style: 'margin-top:10px' });
+  const nameField = createField('Library title', 'text', 'e.g. Cellular Respiration — Cram Sheet');
+  const resultBox = el('div', { style: 'display:none' });
+
+  const buildBtn = btn([scIcon('sparkles'), ' Build Cram Sheet'], 'primary', { full: true, onclick: async () => {
+    const raw = replyArea.value.trim();
+    if (!raw) { showToast('Paste the AI’s reply first'); replyArea.focus(); return; }
+    errEl.style.display = 'none'; fixBtn.style.display = 'none'; warnEl.style.display = 'none'; resultBox.style.display = 'none'; built = null;
+    buildBtn.disabled = true; buildBtn.replaceChildren(scLbl('hourglass', ' Building…'));
+    try {
+      const SM = await ensureSmgenLib();
+      built = await buildSheetFromReply(raw, SM);
+      nameField.querySelector('input').value = built.title || '';
+      statusEl.textContent = `✓ ${nOf(built.pages, 'page')} · ${built.doc.blocks ? nOf(built.doc.blocks.length, 'block') : 'sheet'}${built.fixes ? ` · ${nOf(built.fixes, 'automatic fix', 'automatic fixes')} applied` : ''}`;
+      resultBox.style.display = '';
+      if (built.warnings.length) { warnEl.textContent = '⚠ ' + built.warnings.join('\n⚠ '); warnEl.style.display = ''; }
+      if (built.fitErr) { fixBtn._err = built.fitErr; fixBtn.style.display = ''; }
+      renderSheetPreview(built.pdfFile, previewHost);
+    } catch (e) {
+      errEl.textContent = e.smgenLines && e.smgenLines.length ? `${e.message}\n\n${e.smgenLines.map(l => '• ' + l).join('\n')}` : (e.message || 'Could not build the sheet.');
+      errEl.style.display = '';
+      if (e.smgenKind) { fixBtn._err = e; fixBtn.style.display = ''; }
+    } finally {
+      buildBtn.disabled = false; buildBtn.replaceChildren(scIcon('sparkles'), ' Build Cram Sheet');
+    }
+  } });
+
+  const addBtn = btn([scIcon('book-open'), ' Add to Library'], 'primary', { full: true, onclick: async () => {
+    if (!built) return;
+    const name = nameField.querySelector('input').value.trim() || built.title || 'Cram sheet';
+    addBtn.disabled = true;
+    try {
+      const { content, pdfTextVer, pdfPageOffsets } = await extractFileText(built.pdfFile);
+      if (!content) { showToast('No text found in the sheet'); return; }
+      const u8 = new Uint8Array(await built.pdfFile.arrayBuffer()); let b64 = ''; const CH = 8192;
+      for (let i = 0; i < u8.length; i += CH) b64 += String.fromCharCode(...u8.subarray(i, i + CH));
+      const id = uid('s');
+      await blobStore.setChunks('pdf', id, 'data:application/pdf;base64,' + btoa(b64));
+      const src = { id, name, type: 'pdf', content, chapters: [], hasPdf: true, ...(pdfPageOffsets ? { pdfTextVer, pdfPageOffsets } : {}),
+        hasHtml: false, libraryFolderId: defaultFolderId || null, subjectKey: null, timeSpentSec: 0, charsRead: 0 };
+      state.sources.push(src);
+      hashContent(content).then(h => { if (h) { src.contentHash = h; scheduleSave(); } });
+      scheduleSave(); closeModal(); renderView('library'); showToast(`Cram sheet added: ${name} 📖`);
+    } catch (e) { showToast('Could not add the sheet: ' + (e?.message || e)); }
+    finally { addBtn.disabled = false; }
+  } });
+  addBtn.style.marginTop = '12px'; copyBtn.style.marginTop = '12px';
+  const dlRow = el('div', { style: 'display:flex;gap:8px;margin-top:8px;flex-wrap:wrap' },
+    btn([scIcon('download'), ' PDF'], 'ghost', { small: true, onclick: () => built && smgenDownload([built.pdfFile], 'application/pdf', built.stem + '.pdf') }),
+    btn([scIcon('download'), ' .smgen.json'], 'ghost', { small: true, title: 'Keep the editable source — import it again any time', onclick: () => built && smgenDownload([built.jsonText], 'application/json', built.stem + '.smgen.json') }));
+  resultBox.append(statusEl, warnEl, previewHost, el('div', { style: 'margin-top:10px' }, nameField), addBtn, dlRow);
+
+  wrap.append(
+    el('div', { class: 'u-muted-11', style: 'margin-bottom:12px;line-height:1.5' }, 'Describe a topic, copy the prompt into any chat AI (ChatGPT, Claude, Gemini…), paste its JSON reply back, and the Library builds a printable cram-sheet PDF — entirely in your browser.'),
+    lab('1 · What should it cover?'), topicArea,
+    el('div', { class: 'grid-2', style: 'margin-top:10px' }, el('div', { class: 'field' }, el('label', {}, 'Length'), pagesSel), el('div', { class: 'field' }, el('label', {}, 'Paper'), paperSel)),
+    extraField, copyBtn, promptFallback,
+    lab('2 · Paste the AI’s reply', true), replyArea,
+    el('div', { style: 'display:flex;align-items:center;gap:8px;margin-top:8px;flex-wrap:wrap' },
+      btn([scIcon('upload'), ' Import .json'], 'ghost', { small: true, onclick: () => fileIn.click() }), fileIn,
+      el('div', { style: 'font-size:11px;color:var(--muted)' }, 'or paste the reply above directly')),
+    el('div', { style: 'margin-top:12px' }, buildBtn), errEl, fixBtn, resultBox);
+}
+
 function openAddSourceModal(defaultFolderId) {
   openModal('Add Source Text', body => {
+    // Pill tab bar (same anatomy as the Create Deck modal's tabs): Text / File | ✨ AI Cram Sheet
+    const tabStyle = 'flex:1;padding:8px;font-size:12px;font-weight:700;font-family:inherit;border:none;cursor:pointer;';
+    const tabText  = el('button', { style: tabStyle + 'background:var(--blue);color:#fff', onclick: () => switchSourceTab('text') }, scLbl('file-text', ' Text / File'));
+    const tabSheet = el('button', { style: tabStyle + 'background:rgba(255,255,255,0.06);color:var(--muted)', onclick: () => switchSourceTab('sheet') }, scLbl('sparkles', ' AI Cram Sheet'));
+    body.appendChild(el('div', { style: 'display:flex;gap:0;margin-bottom:10px;border-radius:8px;overflow:hidden;border:1px solid rgba(255,255,255,0.1)' }, tabText, tabSheet));
+    const addPane = el('div'), sheetPane = el('div', { style: 'display:none' });
+    body.append(addPane, sheetPane);
+    let sheetBuilt = false;
+    function switchSourceTab(t) {
+      const on = 'background:var(--blue);color:#fff', off = 'background:rgba(255,255,255,0.06);color:var(--muted)';
+      tabText.style.cssText = tabStyle + (t === 'text' ? on : off);
+      tabSheet.style.cssText = tabStyle + (t === 'sheet' ? on : off);
+      addPane.style.display = t === 'text' ? '' : 'none';
+      sheetPane.style.display = t === 'sheet' ? '' : 'none';
+      if (t === 'sheet' && !sheetBuilt) { sheetBuilt = true; renderSmgenGenerator(sheetPane, defaultFolderId); }
+    }
     const nameField=createField('Title / Name','text','e.g. Of Mice and Men — Steinbeck');
     const typeWrap=el('div',{class:'field'},el('label',{},'Source Type'));
     const typeSel=el('select',{class:'u-input'});
-    [['text','Plain text (paste below)'],['file','File (.txt, .pdf, .epub, .mobi)']].forEach(([v,l])=>typeSel.appendChild(el('option',{value:v,class:'u-bg'},l)));
+    [['text','Plain text (paste below)'],['file','File (.txt, .pdf, .epub, .mobi, .smgen.json)']].forEach(([v,l])=>typeSel.appendChild(el('option',{value:v,class:'u-bg'},l)));
     typeWrap.appendChild(typeSel);
     const contentWrap=el('div',{});
 
@@ -959,12 +1313,15 @@ function openAddSourceModal(defaultFolderId) {
       } else {
         const statusEl=el('div',{style:'display:none'}), errEl=el('div',{class:'error-msg',style:'display:none'});
         const zone=el('label',{class:'pdf-zone'},
-          el('input',{type:'file',accept:'.pdf,.txt,.epub,.mobi',onchange:async e=>{
-            const file=e.target.files?.[0]; if(!file)return;
-            zone.querySelector('.pdf-zone-name').textContent=file.name;
+          el('input',{type:'file',accept:'.pdf,.txt,.epub,.mobi,.smgen.json,.smgen',onchange:async e=>{
+            const raw=e.target.files?.[0]; if(!raw)return;
+            zone.querySelector('.pdf-zone-name').textContent=raw.name;
             statusEl.style.display='none'; errEl.style.display='none';
-            statusEl.textContent='⏳ Extracting…'; statusEl.className=''; statusEl.style.display='';
+            zone._extractedText=''; zone._extractedChapters=[]; zone._extractedHtmlChapters=null; zone._extractedPdfMeta=null; zone._pdfDataUrl=null;   // a failed pick must not leave the previous file's data behind
+            statusEl.textContent=isSmgenFile(raw)?'⏳ Converting SMgen sheet to PDF…':'⏳ Extracting…'; statusEl.className=''; statusEl.style.display='';
             try{
+              const conv=await libraryFileFrom(raw), file=conv.file;       // .smgen.json → PDF File; anything else unchanged
+              if(conv.title){ const ni=nameField.querySelector('input'); if(!ni.value.trim()) ni.value=conv.title; }
               const {content, chapters, htmlChapters, pdfTextVer, pdfPageOffsets}=await extractFileText(file);
               zone._extractedPdfMeta=pdfPageOffsets?{pdfTextVer,pdfPageOffsets}:null;
               zone._extractedText=content;
@@ -976,18 +1333,18 @@ function openAddSourceModal(defaultFolderId) {
                 const u8=new Uint8Array(buf2);let b64='';const BCHUNK=8192;for(let _i=0;_i<u8.length;_i+=BCHUNK)b64+=String.fromCharCode(...u8.subarray(_i,_i+BCHUNK));b64=btoa(b64);
                 zone._pdfDataUrl='data:application/pdf;base64,'+b64;
               }
-              statusEl.textContent=`✓ Extracted ${nOf(content.length,'character')}${chapters.length?` · ${chapters.length} chapter${chapters.length!==1?'s':''} found`:''}`; statusEl.className='success-badge'; statusEl.style.display='';
+              statusEl.textContent=`✓ ${conv.pages?`SMgen sheet → ${nOf(conv.pages,'page')} PDF · `:''}Extracted ${nOf(content.length,'character')}${chapters.length?` · ${chapters.length} chapter${chapters.length!==1?'s':''} found`:''}${conv.warning?' · '+conv.warning:''}`; statusEl.className='success-badge'; statusEl.style.display='';
             }catch(err){ statusEl.style.display='none'; errEl.textContent='Could not read file: '+(err?.message||String(err)); errEl.style.display=''; }
           }}),
           el('div',{style:'font-size:34px'},scIcon('folder-open')),el('div',{class:'pdf-zone-name',style:'font-size:13px;font-weight:700'},'Click to choose file'),
-          el('div',{class:'u-muted-11'},'.txt · .pdf · .epub · .mobi')
+          el('div',{class:'u-muted-11'},'.txt · .pdf · .epub · .mobi · .smgen.json')
         );
         contentWrap.append(zone,statusEl,errEl);
       }
     }
     typeSel.addEventListener('change',renderContentInput); renderContentInput();
 
-    body.append(nameField,typeWrap,contentWrap,btn('Add Source','primary',{full:true,onclick:()=>{
+    addPane.append(nameField,typeWrap,contentWrap,btn('Add Source','primary',{full:true,onclick:()=>{
       const name=nameField.querySelector('input').value.trim(); if(!name){ showToast('Enter a title'); return; }
       let content='', chapters=[], htmlChapters=null;
       if(typeSel.value==='text') content=contentWrap.querySelector('textarea')?.value.trim()||'';

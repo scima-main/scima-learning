@@ -1,4 +1,9 @@
-# CHANGELOG (last updated 29th November 2026, UTC)
+# CHANGELOG (last updated 30th November 2026, UTC)
+
+#### VERSION 2026.11.03-ALPHA	
+
+- .smgen.json files accepted by library import
+- new **✨ AI Cram Sheet** tab in Add Source
 
 #### VERSION 2026.11.02-ALPHA	
 

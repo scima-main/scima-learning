@@ -68,7 +68,7 @@ makes a network call.
 | `home/shared/` | Cross-context libraries: `shared.js` (sanitizers, rich text), `srs-core.js` + `srs.js` (schedulers), `theme.js` (presets/schedule), `scima-schema.js` (interchange schemas), `translate-shared.js` (define/translate/pinyin), `pdf-text.js` (PDF page-text reconstruction + best-effort LaTeX recovery; pure logic, Node-exportable, lazy-loaded on PDF import). |
 | `home/assets/svg/` | The one icon system: `<name>.svg` standalone files + the generated `icons.svg` sprite (both emitted by `build.py` — never hand-edited). `shared/icons.js` inlines the sprite once per document; every glyph in the UI is then a `<use>` reference (`scIcon/scLbl/scAuto`), so icons share one 24×24 stroke grid, size with font-size and colour with `currentColor`. Icon fields in catalogs (nav, modes, achievements, quests, source types) hold icon NAMES; user-chosen deck/folder emoji flow through the same renderers and are detected by `scIsIconName()`. |
 | `home/app/` | The dashboard split: `dashboard-core.js` (must load first) … `dashboard-bootstrap.js` (must load last), plus per-view modules. |
-| `home/lib/` | Vendored bundles: KaTeX (+mhchem), fflate (zip), EPUB/MOBI parsers, process-shim, lazily-loaded pdf.js. |
+| `home/lib/` | Vendored bundles: KaTeX (+mhchem), fflate (zip), EPUB/MOBI parsers, process-shim, lazily-loaded pdf.js, lazily-loaded SMgen JS (`smgen.min.js`, .smgen.json → PDF). |
 | `backend/app/` | FastAPI app: `main.py` (routes/mounts/middleware), `db.py` (SQLite), `schemas.py` (pydantic API contract), `scimaschema.py` (server mirror of `scima-schema.js`), `ratelimit.py`, `migrate_db.py`. |
 | `backend/tests/` | API sanity tests (`test_api.py`) against a throwaway DB. |
 | `community/` | Legacy standalone community page (archived). `/community` is no longer mounted — it 302s to `/#community` (§4.2); the live view lives in the landing document. |
@@ -212,6 +212,33 @@ copy-its-link button; and bootstrap's init() resolves the hash's FIRST path
 - **Library parsing**: EPUB/MOBI bundles + lazily fetched pdf.js produce
   chapters/bookmarks/citations; citations (`{sourceId, chapterId, charStart,
   charEnd}`) travel on cards and render as "📖 Source" badges in study.
+- **SMgen import** (`dashboard-library.js`, `lib/smgen.min.js`): `.smgen.json`
+  study sheets (and `.smgen` packs) picked in Add Source / Import Source are
+  converted to a PDF `File` at pick time by `libraryFileFrom()` →
+  `smgenToPdfFile()`, so everything downstream (text extraction, `pdf_blob_<id>`
+  storage, reader) sees an ordinary PDF and the source is stored as `type:'pdf'`.
+  The engine (SMgen JS: layout + fit loop + PDF writer + embedded DejaVu subset,
+  ~0.8 MB, dependency-free, no network) is lazy-loaded via `ensureSmgenLib()`
+  only when such a file is chosen, like pdf.js. Schema/lint failures surface as
+  an inline error listing the JSON-pointer paths; a sheet whose page target
+  can't be met is retried with `draft:true` and flagged in the status line. The
+  original `.smgen.json` is not retained (only the PDF + its text). Bundled
+  fonts are Bitstream Vera-licensed DejaVu subsets (see the banner in
+  `smgen.min.js`).
+- **AI Cram Sheet tab** (`dashboard-library.js` `renderSmgenGenerator`, `shared/smgen-llm-prompt.md`):
+  second pill tab of the Add Source modal (same anatomy as Create Deck's tabs),
+  the Copy / Paste counterpart of AI Capture for SMgen. `shared/smgen-llm-prompt.md`
+  is the SMgen authoring manual rewritten for a chat LLM with no CLI (single
+  ```json reply, capacity guidance, enums taken from the engine's schema, a worked
+  example); it is fetched lazily and the UI appends a request block (topic, page
+  budget → `fit.targetPages`, paper). The pasted reply goes through
+  `extractSmgenJsonText` (fences/chatter/truncation) → `SMgen.parse` →
+  `SMgen.render` (on schema errors one `SMgen.fix` retry; on a missed page budget a
+  `draft:true` render). Errors list JSON-pointer paths and can be copied back to the
+  AI as a "fix request". Result is added exactly like an imported `.smgen.json`
+  (type `'pdf'`). Keep the prompt's example valid: `test_library_smgen_ai.py`
+  validates and renders it. When SMgen's schema changes, update the prompt's block
+  reference (the engine's `SMgen.schema()` is the source of truth).
 - **PDF internal links** (`dashboard-library.js`, reader): a PDF's own
   cross-references (equation/figure/citation/TOC links — `Link` annotations
   with a `/Dest` or `/GoTo` action) are live. `addPdfLinkLayer()` overlays one
