@@ -1,4 +1,8 @@
-# CHANGELOG (last updated 30th November 2026, UTC)
+# CHANGELOG (last updated 2nd December 2026, UTC)
+
+#### VERSION 2026.12.01-ALPHA
+
+- smgen bundle rendering improvements
 
 #### VERSION 2026.11.03-ALPHA	
 
