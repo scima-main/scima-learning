@@ -336,6 +336,22 @@ function ensureSmgenLib() {
   return _smgenLibPromise;
 }
 
+// The user's SMgen rendering prefs (Settings → SMgen Sheets) as engine options: SCIMA-theme colour sync,
+// layout/padding overrides, performance switches. {} when nothing is enabled (default output is unchanged)
+// or when the loaded engine predates SMgen.appearance.
+function smgenRenderOptions(SM) {
+  try { return (SM && SM.appearance && SM.appearance.toRenderOptions(state.settings.smgenRender)) || {}; }
+  catch (e) { return {}; }
+}
+// Render with those prefs. A preference must never turn a valid sheet into a failure: if the layout overrides
+// push it past its page budget we retry with colour sync only (and drafts never use layout overrides at all).
+function smgenRender(SM, input, extra) {
+  const ro = smgenRenderOptions(SM), colour = ro.themeSync ? { themeSync: ro.themeSync } : {};
+  if (extra && extra.draft) return SM.render(input, Object.assign({}, colour, extra));
+  const r = SM.render(input, Object.assign({}, ro, extra));
+  return (!r.pdf && ro.overrides) ? SM.render(input, Object.assign({}, colour, extra)) : r;
+}
+
 // Compact, human-readable summary of an SmgenError's diagnostics (schema / lint / asset problems).
 function smgenErrorMessage(e) {
   const errs = (e && Array.isArray(e.diagnostics) ? e.diagnostics : []).filter(d => d && d.severity === 'error');
@@ -355,8 +371,8 @@ async function smgenToPdfFile(file) {
   if (!isPack && !input.trim()) throw new Error('File appears to be empty');
   let r, warning = '';
   try {
-    r = SM.render(input);
-    if (!r.pdf) { r = SM.render(input, { draft: true }); warning = 'page target not met — imported as a draft layout'; }
+    r = smgenRender(SM, input);
+    if (!r.pdf) { r = smgenRender(SM, input, { draft: true }); warning = 'page target not met — imported as a draft layout'; }
   } catch (e) { throw new Error(smgenErrorMessage(e)); }
   if (!r || !r.pdf) throw new Error('SMgen produced no PDF');
   let title = '';
@@ -1094,7 +1110,7 @@ async function buildSheetFromReply(raw, SM) {
   if (!doc || typeof doc !== 'object' || Array.isArray(doc)) throw fail('parse', 'Expected a JSON object (the sheet document).');
 
   const warnings = []; let fixes = 0, r = null, fitErr = null;
-  const attempt = d => { r = SM.render(d); if (!r.pdf) r = null; return r; };
+  const attempt = d => { r = smgenRender(SM, d); if (!r.pdf) r = null; return r; };
   try { attempt(doc); }
   catch (e) {
     if (!e || !Array.isArray(e.diagnostics)) throw e;
@@ -1113,7 +1129,7 @@ async function buildSheetFromReply(raw, SM) {
     const actual = fitRep && fitRep.actualPages;
     const sug = ((fitRep && fitRep.suggestions) || []).slice(0, 4).map(x => `remove ${x.patch && x.patch.path} (${x.reason || 'low priority'})`);
     const lines = [`needs ${actual || 'more'} page(s) but the budget is ${target}`].concat(sug);
-    try { r = SM.render(doc, { draft: true }); } catch (e) { throw fail('fit', smgenErrorMessage(e), lines); }
+    try { r = smgenRender(SM, doc, { draft: true }); } catch (e) { throw fail('fit', smgenErrorMessage(e), lines); }
     warnings.push(`does not fit ${target} page(s) — built as a ${r.pages}-page draft`);
     fitErr = fail('fit', warnings[0], lines);                        // surfaced as a warning + fix request; the draft itself is still usable
   }

@@ -50,6 +50,7 @@ const PANEL_ALIASES = {
   accessibility:'accessibility', a11y:'accessibility', notifications:'accessibility',
   ai:'ai', integrations:'ai', llm:'ai',
   library:'library', reading:'library',
+  smgen:'smgen', sheets:'smgen', cramsheets:'smgen',
   navigation:'navigation', nav:'navigation',
   data:'data', backup:'data',
   help:'help',
@@ -438,6 +439,68 @@ function renderSettings(c) {
     makeToggle('Text-to-Speech','Read cards aloud during study','tts'),
     makeToggle('Push Notifications','Daily review reminders','notifications')
   );
+
+  // ── 7b. 📄 SMgen Sheets — how imported / AI-built SMgen study sheets are rendered to PDF ──
+  // Stored as state.settings.smgenRender (same shape as SMgen.appearance.defaultSettings(), which is what the
+  // Library normalises it with at render time — so a stale or hand-edited value can never reach the engine).
+  // This page doesn't load the SMgen engine, hence the small inline default.
+  const smgenCard=el('div',{class:'card',style:'padding:20px'},panelHeader(scLbl('file-text','SMgen Sheets'),'smgen','var(--blue)'));
+  (function buildSmgenCard(){
+    const D=()=>({v:1,themeSync:{enabled:false,paper:'theme'},overrides:{enabled:false,page:{margins:null,gutter:null,gap:null,boxPadding:null,columns:null,boxes:null},density:null},performance:{preset:'default',fill:null,polish:null,shuffleWindow:null,autoSpan:null}});
+    // Fill in any missing keys IN PLACE (never replace existing nested objects: controls hold references to them).
+    const fillMissing=(t,d)=>{ for(const k of Object.keys(d)){ if(d[k]&&typeof d[k]==='object'){ if(!t[k]||typeof t[k]!=='object')t[k]={}; fillMissing(t[k],d[k]); } else if(!(k in t))t[k]=d[k]; } return t; };
+    const cur=()=>{ if(!state.settings.smgenRender||typeof state.settings.smgenRender!=='object')state.settings.smgenRender={}; return fillMissing(state.settings.smgenRender,D()); };
+    const save=()=>{ scheduleSave(); };
+    const sub=(t)=>el('div',{style:'font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:0.05em;color:var(--muted);margin:16px 0 8px'},t);
+    const hint=(t)=>el('div',{style:'font-size:11px;color:var(--muted);margin-top:6px'},t);
+    const toggle=(label,desc,get,set)=>{
+      const sw=el('button',{type:'button',role:'switch',class:'toggle'+(get()?' on':''),'aria-checked':String(!!get()),'aria-label':label,title:desc,onclick:()=>{ set(!get()); sw.classList.toggle('on',!!get()); sw.setAttribute('aria-checked',String(!!get())); save(); refresh(); }},el('div',{class:'toggle-knob'}));
+      return el('div',{class:'toggle-row'},el('div',{class:'toggle-info'},el('div',{class:'toggle-label'},label),el('div',{class:'toggle-desc'},desc)),sw);
+    };
+    const select=(label,opts,get,set)=>{
+      const sel=el('select',{class:'u-input','aria-label':label,onchange:e=>{ set(e.target.value===''?null:e.target.value); save(); }});
+      opts.forEach(([v,t])=>{ const o=el('option',{value:v,class:'u-bg'},t); if(String(get()===null?'':get())===v)o.selected=true; sel.appendChild(o); });
+      return el('label',{style:'display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)'},label,sel);
+    };
+    const mm=(label,key,max)=>{
+      const c=cur().overrides.page, inp=el('input',{type:'number',class:'u-input','aria-label':label+' (mm)',min:'0',max:String(max),step:'0.5',placeholder:'doc',style:'width:80px',value:c[key]===null?'':String(parseFloat(c[key])),
+        oninput:e=>{ const v=e.target.value; if(v===''){ c[key]=null; inp.style.borderColor=''; save(); return; } const n=Number(v); if(n>=0&&n<=max){ c[key]=n+'mm'; inp.style.borderColor=''; save(); } else inp.style.borderColor='rgba(239,68,68,0.6)'; }});
+      return el('label',{style:'display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--muted)'},label+' (mm)',inp);
+    };
+    const tri=[['','Preset / doc'],['true','On'],['false','Off']];
+    const triGet=(o,k)=>o[k]===null?'':String(o[k]), triSet=(o,k)=>v=>{ o[k]=v===null?null:v==='true'; };
+    const body=el('div');
+    function refresh(){
+      body.replaceChildren();
+      const c=cur();
+      body.append(
+        toggle('Match my SCIMA theme','Colour imported and AI-built sheets with your current Appearance theme (including scheduled themes). Mono, ink-saver and dyslexia sheets keep their own colours',()=>c.themeSync.enabled,v=>{ c.themeSync.enabled=v; })
+      );
+      if(c.themeSync.enabled) body.append(el('div',{style:'padding:6px 0 4px'},select('Page background',[['theme','Theme background (dark themes use a lot of ink)'],['white','Keep white — print-friendly']],()=>c.themeSync.paper,v=>{ c.themeSync.paper=v==='white'?'white':'theme'; })));
+      body.append(sub('Rendering overrides'),toggle('Override sheet layout','Replace the document’s own margins, padding and columns. Blank fields keep the sheet’s value',()=>c.overrides.enabled,v=>{ c.overrides.enabled=v; }));
+      if(c.overrides.enabled){
+        const p=c.overrides.page;
+        body.append(
+          el('div',{style:'display:flex;gap:12px;flex-wrap:wrap;margin:6px 0'},mm('Margins','margins',40),mm('Gutter','gutter',20),mm('Block gap','gap',15),mm('Box padding','boxPadding',10)),
+          el('div',{style:'display:flex;gap:12px;flex-wrap:wrap;margin:6px 0'},
+            select('Columns',[['','Sheet'],['1','1'],['2','2'],['3','3'],['4','4'],['5','5'],['6','6'],['auto','Auto']],()=>p.columns,v=>{ p.columns=v===null?null:(v==='auto'?'auto':Number(v)); }),
+            select('Density',[['','Sheet'],['comfortable','Comfortable'],['compact','Compact'],['dense','Dense']],()=>c.overrides.density,v=>{ c.overrides.density=v; }),
+            select('Boxes',tri.map(([a,b])=>[a,a===''?'Sheet':b]),()=>triGet(p,'boxes'),triSet(p,'boxes'))),
+          hint('If your padding makes a sheet miss its page target, it is rendered without the layout overrides instead of failing.'));
+      }
+      const f=c.performance;
+      body.append(sub('Performance'),
+        el('div',{style:'display:flex;gap:12px;flex-wrap:wrap;margin:6px 0'},
+          select('Preset',[['default','Default — best layout'],['fast','Fast — no fill, no polish (≈10× quicker)'],['fastest','Fastest — also fixed 3 columns']],()=>f.preset,v=>{ f.preset=v||'default'; }),
+          select('Fill pages',tri,()=>triGet(f,'fill'),triSet(f,'fill')),
+          select('Polish layout',tri,()=>triGet(f,'polish'),triSet(f,'polish')),
+          select('Auto-widen blocks',tri,()=>triGet(f,'autoSpan'),triSet(f,'autoSpan'))),
+        hint('Fill and polish tidy the page layout and account for nearly all render time; turning them off keeps the same page count.'));
+      body.append(el('div',{style:'margin-top:14px'},btn([scIcon('rotate-ccw'),' Reset SMgen settings'],'ghost',{onclick:()=>{ state.settings.smgenRender=D(); save(); refresh(); }})));
+    }
+    smgenCard.append(el('div',{style:'font-size:12px;color:var(--muted);margin-bottom:6px'},'How .smgen sheets you import, and cram sheets the AI builds, are rendered to PDF. Applies to sheets added from now on.'),body);
+    refresh();
+  })();
 
   // ── 7. 📖 Library & Reading — the reader's language/definition options ──
   const libraryCard=el('div',{class:'card',style:'padding:20px'},panelHeader(scLbl('book-open','Library & Reading'),'library','var(--blue)'));
@@ -1366,7 +1429,7 @@ function renderSettings(c) {
   // links point at the exact control group, not the top of Settings.
   [[helpCard,'help'],[studyCard,'study'],[scratchCard,'scratch'],
    [appearCard,'appearance'],[subjectsCard,'subjects'],[a11yCard,'accessibility'],
-   [aiCard,'ai'],[libraryCard,'library'],[navCard,'navigation'],[dataCard,'data']]
+   [aiCard,'ai'],[libraryCard,'library'],[smgenCard,'smgen'],[navCard,'navigation'],[dataCard,'data']]
     .forEach(([cardEl, key]) => cardEl.setAttribute('data-settings-panel', key));
 
   function scSettingsFlash(panel) {
@@ -1410,7 +1473,7 @@ function renderSettings(c) {
   // Panel pairing (rows of the grid): study|scratchpad, appearance|subjects,
   // accessibility|AI, library|navigation — similar-height neighbours, and a
   // logical reading order once the grid collapses to one column on phones.
-  grid.append(studyCard, scratchCard, appearCard, subjectsCard, a11yCard, aiCard, libraryCard, navCard);
+  grid.append(studyCard, scratchCard, appearCard, subjectsCard, a11yCard, aiCard, libraryCard, smgenCard, navCard);
 
   c.append(
     el('div', { style:'margin-bottom:24px' }, el('div', { class:'section-title' }, 'Settings')),

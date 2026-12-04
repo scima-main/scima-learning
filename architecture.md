@@ -225,6 +225,17 @@ copy-its-link button; and bootstrap's init() resolves the hash's FIRST path
   original `.smgen.json` is not retained (only the PDF + its text). Bundled
   fonts are Bitstream Vera-licensed DejaVu subsets (see the banner in
   `smgen.min.js`).
+- **SMgen render prefs** (Settings → *SMgen Sheets*, `dashboard-settings.js`; `smgenRenderOptions()` /
+  `smgenRender()` in `dashboard-library.js`): `state.settings.smgenRender` holds three opt-in groups —
+  *Match my SCIMA theme* (`themeSync`: SMgen reads the live `--bg/--text/--blue…` CSS vars that
+  `applyThemeVars` sets, so scheduled themes are already resolved; `paper: 'white'` keeps a print-friendly
+  page), *layout overrides* (margins/gutter/gap/box padding/columns/density/boxes) and *performance*
+  (`fast` = no fill/polish, ≈10× quicker). The Library passes them through `SMgen.appearance.toRenderOptions()`,
+  which re-validates everything, so the settings card only needs a tiny inline default (the Settings page
+  doesn't load the engine). All three render sites go through `smgenRender()`: if layout overrides make a
+  sheet miss its page budget it is re-rendered with colour sync only, never as a draft. Defaults are inert:
+  with nothing enabled the engine options are `{}` and output is byte-identical. Tests:
+  `ui/test_library_smgen_settings.py`.
 - **AI Cram Sheet tab** (`dashboard-library.js` `renderSmgenGenerator`, `shared/smgen-llm-prompt.md`):
   second pill tab of the Add Source modal (same anatomy as Create Deck's tabs),
   the Copy / Paste counterpart of AI Capture for SMgen. `shared/smgen-llm-prompt.md`
